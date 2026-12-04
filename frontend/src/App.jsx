@@ -5,6 +5,7 @@ import About from './pages/About';
 import Features from './pages/Features';
 import Contact from './pages/Contact';
 import AdminDashboard from './pages/AdminDashboard';
+import LoadSimulator from './pages/LoadSimulator';
 import { fetchMetrics } from './services/api';
 
 export default function App() {
@@ -86,6 +87,10 @@ export default function App() {
           metrics={metrics}
           refreshMetrics={loadMetrics}
           triggerNotification={triggerNotification}
+          onOpenSimulator={() => {
+            setActiveApp('public');
+            setActiveTab('simulator');
+          }}
           theme={theme}
         />
       ) : (
@@ -100,7 +105,20 @@ export default function App() {
           {activeTab === 'about' && (
             <About onNavigate={(tab) => setActiveTab(tab)} theme={theme} />
           )}
-          {activeTab === 'features' && <Features theme={theme} />}
+          {activeTab === 'features' && (
+            <Features
+              triggerNotification={triggerNotification}
+              onNavigate={(tab) => setActiveTab(tab)}
+              theme={theme}
+            />
+          )}
+          {activeTab === 'simulator' && (
+            <LoadSimulator
+              metrics={metrics}
+              refreshMetrics={loadMetrics}
+              triggerNotification={triggerNotification}
+            />
+          )}
           {activeTab === 'contact' && (
             <Contact triggerNotification={triggerNotification} theme={theme} />
           )}

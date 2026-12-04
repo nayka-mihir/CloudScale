@@ -4,15 +4,36 @@ import {
   ShieldCheck, 
   Activity, 
   RefreshCw, 
-  Server
+  Server,
+  Cpu,
+  ArrowRight
 } from 'lucide-react';
-import { pingServer, fetchServerInfo } from '../services/api';
+import { pingServer, fetchServerInfo, runWorkloadOperation } from '../services/api';
 
-export default function Features({ theme }) {
+export default function Features({ theme, triggerNotification, onNavigate }) {
   const [pingResult, setPingResult] = useState(null);
   const [pinging, setPinging] = useState(false);
   const [serverInfo, setServerInfo] = useState(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
+  const [runningTask, setRunningTask] = useState(null);
+  const [taskResult, setTaskResult] = useState(null);
+
+  const handleRunWorkload = async (type) => {
+    setRunningTask(type);
+    try {
+      const res = await runWorkloadOperation(type);
+      setTaskResult(res);
+      if (triggerNotification) {
+        triggerNotification(`Workload '${type}' (${res.cpuProfile}) executed in ${res.durationMs}ms on ${res.handledBy?.instanceId || res.handledBy?.hostname}`);
+      }
+    } catch (err) {
+      if (triggerNotification) {
+        triggerNotification(`Workload execution failed: ${err.message}`);
+      }
+    } finally {
+      setRunningTask(null);
+    }
+  };
 
   const handlePing = async () => {
     setPinging(true);
@@ -159,6 +180,73 @@ export default function Features({ theme }) {
             <div>
               <span className="text-slate-500 block text-[10px] font-sans uppercase tracking-wider font-semibold mb-1">AVAILABILITY ZONE</span>
               <span className="text-slate-900 dark:text-indigo-400 font-bold">{serverInfo.availabilityZone}</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Realistic Application Workload Tasks (Module 3) */}
+      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all space-y-4">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div>
+            <h3 className="text-slate-900 dark:text-white font-bold text-base flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-red-600 dark:text-cyan-400" />
+              Submit Realistic Computational Workload
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Trigger genuine backend operations with distinct CPU profiles routed through ALB
+            </p>
+          </div>
+          {onNavigate && (
+            <button
+              onClick={() => onNavigate('simulator')}
+              className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white dark:bg-cyan-500 dark:hover:bg-cyan-400 dark:text-slate-950 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              Open Full Load Simulator
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            { id: 'normal', title: 'Normal Request', badge: 'Low CPU', desc: 'Standard lightweight endpoint' },
+            { id: 'moderate', title: 'Data Processing', badge: 'Moderate CPU', desc: 'Sort & filter 20k records' },
+            { id: 'heavy', title: 'Large Computation', badge: 'High CPU', desc: 'SHA-256 + prime math' },
+            { id: 'batch', title: 'Batch Processing', badge: 'Sustained CPU', desc: 'Multi-chunk batch pipeline' }
+          ].map((item) => (
+            <button
+              key={item.id}
+              onClick={() => handleRunWorkload(item.id)}
+              disabled={runningTask !== null}
+              className="p-3.5 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 hover:border-red-400 dark:hover:border-cyan-500 text-left transition-all cursor-pointer disabled:opacity-50"
+            >
+              <div className="text-xs font-bold text-slate-900 dark:text-white">{item.title}</div>
+              <div className="text-[10px] font-mono font-semibold text-red-600 dark:text-cyan-400 my-1">{item.badge}</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {runningTask === item.id ? 'Executing on EC2...' : item.desc}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        {taskResult && (
+          <div className="p-4 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 font-mono text-xs grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <span className="text-slate-500 block text-[10px] font-sans uppercase font-semibold">OPERATION</span>
+              <span className="text-slate-900 dark:text-white font-bold uppercase">{taskResult.operation} ({taskResult.cpuProfile})</span>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px] font-sans uppercase font-semibold">COMPUTE TIME</span>
+              <span className="text-amber-600 dark:text-amber-400 font-bold">{taskResult.durationMs} ms</span>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px] font-sans uppercase font-semibold">HANDLED BY NODE</span>
+              <span className="text-red-600 dark:text-cyan-400 font-bold">{taskResult.handledBy?.instanceId || taskResult.handledBy?.hostname}</span>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px] font-sans uppercase font-semibold">AVAILABILITY ZONE</span>
+              <span className="text-indigo-600 dark:text-indigo-400 font-bold">{taskResult.handledBy?.availabilityZone}</span>
             </div>
           </div>
         )}

@@ -52,6 +52,7 @@ export default function Navbar({
                 { id: 'home', label: 'Home' },
                 { id: 'about', label: 'About' },
                 { id: 'features', label: 'Features' },
+                { id: 'simulator', label: 'Load Simulator' },
                 { id: 'contact', label: 'Contact' }
               ].map((tab) => (
                 <button
@@ -173,12 +174,18 @@ export default function Navbar({
         {/* Mobile Navigation Bar for Public App */}
         {activeApp === 'public' && (
           <div className="md:hidden flex items-center justify-around py-2 border-t border-gray-200 dark:border-slate-800/60">
-            {['home', 'about', 'features', 'contact'].map((tab) => (
+            {[
+              { id: 'home', label: 'Home' },
+              { id: 'about', label: 'About' },
+              { id: 'features', label: 'Features' },
+              { id: 'simulator', label: 'Simulator' },
+              { id: 'contact', label: 'Contact' }
+            ].map((tab) => (
               <button
-                key={tab}
-                onClick={() => setActiveTab(tab)}
-                className={`text-xs capitalize font-medium px-2.5 py-1 rounded-md transition-all ${
-                  activeTab === tab 
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`text-xs font-medium px-2.5 py-1 rounded-md transition-all ${
+                  activeTab === tab.id 
                     ? isLight
                       ? 'bg-white text-slate-900 border border-gray-200 shadow-xs'
                       : 'bg-slate-800 text-cyan-400' 
@@ -187,7 +194,7 @@ export default function Navbar({
                       : 'text-slate-400'
                 }`}
               >
-                {tab}
+                {tab.label}
               </button>
             ))}
           </div>

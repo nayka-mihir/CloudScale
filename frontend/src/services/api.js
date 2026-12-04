@@ -109,4 +109,60 @@ export const fetchInstanceMetrics = async () => {
   return response.data;
 };
 
+export const fetchScalingEvents = async () => {
+  const response = await apiClient.get('/scaling/events');
+  return response.data;
+};
+
+export const resetTelemetryApi = async () => {
+  const response = await apiClient.post('/metrics/reset');
+  return response.data;
+};
+
+// --- Module 5: Self-Healing & Failure Testing ---
+export const simulateInstanceFailureApi = async (instanceId = null) => {
+  const response = await apiClient.post('/chaos/instance-failure', { instanceId });
+  return response.data;
+};
+
+export const simulateAppFailureApi = async (instanceId = null, durationSeconds = 90) => {
+  const response = await apiClient.post('/chaos/app-failure', { instanceId, durationSeconds });
+  return response.data;
+};
+
+export const simulateAzFailureApi = async (az = 'ap-southeast-2a', durationSeconds = 90) => {
+  const response = await apiClient.post('/chaos/az-failure', { az, durationSeconds });
+  return response.data;
+};
+
+export const restoreClusterHealthApi = async () => {
+  const response = await apiClient.post('/chaos/restore');
+  return response.data;
+};
+
+/**
+ * Executes a realistic computational workload operation via stateless HTTP request (no cookies)
+ * so ALB distributes requests across all healthy EC2 targets.
+ */
+export const runWorkloadOperation = async (type = 'normal', baseUrl = '') => {
+  const cleanBase = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
+  const url = `${cleanBase}/api/workloads/${type}`;
+  const start = performance.now();
+
+  const res = await fetch(url, {
+    method: type === 'normal' ? 'GET' : 'POST',
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: type === 'normal' ? undefined : JSON.stringify({ type })
+  });
+
+  const clientDurationMs = Math.round(performance.now() - start);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return { ...data, clientDurationMs };
+};
+
 export default apiClient;
