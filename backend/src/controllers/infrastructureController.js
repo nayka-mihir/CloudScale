@@ -1,4 +1,5 @@
 import * as awsService from '../services/awsService.js';
+import { getSystemTelemetry } from '../services/systemTelemetryService.js';
 
 /**
  * GET /api/infrastructure/status
@@ -80,6 +81,45 @@ export async function getRequestMetrics(req, res, next) {
 export async function getInstancesMetrics(req, res, next) {
   try {
     const data = await awsService.getInstanceMetrics();
+    res.status(200).json(data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/scaling/events
+ * Returns recent Auto Scaling activities (scale-out / scale-in events)
+ */
+export async function getScalingEvents(req, res, next) {
+  try {
+    const data = await awsService.getScalingEvents();
+    res.status(200).json(data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/metrics/system
+ * Returns real-time CPU, Memory, Disk, and Network host metrics
+ */
+export async function getSystemMetrics(req, res, next) {
+  try {
+    const data = getSystemTelemetry();
+    res.status(200).json(data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/metrics/network
+ * Returns CloudWatch / host network traffic telemetry
+ */
+export async function getNetworkMetricsController(req, res, next) {
+  try {
+    const data = await awsService.getNetworkMetrics();
     res.status(200).json(data);
   } catch (err) {
     next(err);

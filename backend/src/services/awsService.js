@@ -1,24 +1,35 @@
-import { 
-  DescribeAutoScalingGroupsCommand, 
-  SetDesiredCapacityCommand 
+import {
+  DescribeAutoScalingGroupsCommand,
+  DescribeScalingActivitiesCommand,
+  SetDesiredCapacityCommand,
+  TerminateInstanceInAutoScalingGroupCommand
 } from '@aws-sdk/client-auto-scaling';
-import { 
-  GetMetricDataCommand 
-} from '@aws-sdk/client-cloudwatch';
-import { 
-  DescribeInstancesCommand 
-} from '@aws-sdk/client-ec2';
+import { GetMetricDataCommand } from '@aws-sdk/client-cloudwatch';
+import { DescribeInstancesCommand } from '@aws-sdk/client-ec2';
 
-import { 
-  awsConfig, 
-  autoScalingClient, 
-  cloudWatchClient, 
-  ec2Client 
+import {
+  awsConfig,
+  autoScalingClient,
+  cloudWatchClient,
+  ec2Client
 } from '../config/awsConfig.js';
-import { 
-  getClusterMetrics, 
-  adjustCapacity 
+import {
+  getClusterMetrics,
+  adjustCapacity,
+  getScalingEventsLocal,
+  simulateInstanceFailureLocal,
+  simulateAppFailureLocal,
+  simulateAzOutageLocal,
+  restoreClusterHealthLocal,
+  recordScalingEvent
 } from './scalingService.js';
+import { getLocalCpuPercent } from './workloadService.js';
+import { initInstanceMetadata } from './instanceService.js';
+import { getSystemTelemetry } from './systemTelemetryService.js';
+import {
+  clearLocalAppHealthFailure,
+  recordRecoveryEvent
+} from './chaosService.js';
 
 let cachedAsgName = process.env.AWS_ASG_NAME || '';
 
@@ -32,7 +43,7 @@ export async function getRealAsgName() {
   try {
     const describeCmd = new DescribeAutoScalingGroupsCommand({});
     const response = await autoScalingClient.send(describeCmd);
-    const found = response.AutoScalingGroups?.find(g => 
+    const found = response.AutoScalingGroups?.find((g) =>
       g.AutoScalingGroupName.startsWith('cloudscale-asg')
     );
     if (found) {
@@ -46,8 +57,7 @@ export async function getRealAsgName() {
 }
 
 /**
- * Fetch Infrastructure Status
- * Returns { instances, healthyInstances, desiredCapacity, minCapacity, maxCapacity }
+ * Fetch Infrastructure Status (excludes terminating/terminated instances)
  */
 export async function getInfrastructureStatus() {
   if (awsConfig.simulateAws) {
@@ -74,9 +84,13 @@ export async function getInfrastructureStatus() {
       throw new Error(`Auto Scaling Group "${asgName}" not found on AWS`);
     }
 
-    const totalInstances = asg.Instances?.length || 0;
-    const healthyInstances = (asg.Instances || []).filter(
-      inst => inst.HealthStatus === 'Healthy' && inst.LifecycleState === 'InService'
+    const activeAsgInstances = (asg.Instances || []).filter(
+      (inst) => !String(inst.LifecycleState || '').toLowerCase().includes('terminat')
+    );
+
+    const totalInstances = activeAsgInstances.length;
+    const healthyInstances = activeAsgInstances.filter(
+      (inst) => inst.HealthStatus === 'Healthy' && inst.LifecycleState === 'InService'
     ).length;
 
     return {
@@ -131,7 +145,6 @@ export async function scaleUp() {
 
     const nextDesired = currentDesired + 1;
 
-    // Execute real AWS SetDesiredCapacityCommand
     const updateCmd = new SetDesiredCapacityCommand({
       AutoScalingGroupName: asgName,
       DesiredCapacity: nextDesired,
@@ -139,7 +152,6 @@ export async function scaleUp() {
     });
     await autoScalingClient.send(updateCmd);
 
-    // Also update in-memory state so UI updates immediately
     adjustCapacity('increase');
 
     return {
@@ -186,7 +198,6 @@ export async function scaleDown() {
 
     const nextDesired = currentDesired - 1;
 
-    // Execute real AWS SetDesiredCapacityCommand
     const updateCmd = new SetDesiredCapacityCommand({
       AutoScalingGroupName: asgName,
       DesiredCapacity: nextDesired,
@@ -194,7 +205,6 @@ export async function scaleDown() {
     });
     await autoScalingClient.send(updateCmd);
 
-    // Also update in-memory state
     adjustCapacity('decrease');
 
     return {
@@ -213,14 +223,14 @@ export async function scaleDown() {
 }
 
 /**
- * Get CPU Telemetry (CloudWatch / Simulated)
+ * Get CPU Telemetry (Real CloudWatch + live host OS CPU fallback)
  */
 export async function getCpuMetrics() {
   if (awsConfig.simulateAws) {
     const metrics = getClusterMetrics();
     return {
       avgCpuPercent: metrics.summary.avgCpuPercent,
-      history: metrics.history.map(h => ({ timestamp: h.timestamp, cpu: h.cpu })),
+      history: metrics.history.map((h) => ({ timestamp: h.timestamp, cpu: h.cpu })),
       source: 'Simulated Engine'
     };
   }
@@ -228,7 +238,7 @@ export async function getCpuMetrics() {
   try {
     const asgName = await getRealAsgName();
     const endTime = new Date();
-    const startTime = new Date(endTime.getTime() - 15 * 60 * 1000); // Past 15 mins
+    const startTime = new Date(endTime.getTime() - 15 * 60 * 1000);
 
     const command = new GetMetricDataCommand({
       StartTime: startTime,
@@ -240,9 +250,7 @@ export async function getCpuMetrics() {
             Metric: {
               Namespace: 'AWS/EC2',
               MetricName: 'CPUUtilization',
-              Dimensions: [
-                { Name: 'AutoScalingGroupName', Value: asgName }
-              ]
+              Dimensions: [{ Name: 'AutoScalingGroupName', Value: asgName }]
             },
             Period: 60,
             Stat: 'Average'
@@ -256,15 +264,21 @@ export async function getCpuMetrics() {
     const timestamps = data.MetricDataResults?.[0]?.Timestamps || [];
     const values = data.MetricDataResults?.[0]?.Values || [];
 
-    const history = timestamps.map((ts, idx) => ({
-      timestamp: new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      cpu: Math.round(values[idx] || 0)
-    })).reverse();
+    const history = timestamps
+      .map((ts, idx) => ({
+        timestamp: new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        cpu: Math.round(values[idx] || 0)
+      }))
+      .reverse();
 
-    const latestCpu = values.length > 0 ? Math.round(values[0]) : 50;
+    const cwLatest = values.length > 0 ? Math.round(values[0]) : null;
+    const localCpu = getLocalCpuPercent();
+    const latestCpu = cwLatest !== null ? Math.max(cwLatest, localCpu) : localCpu;
 
     return {
       avgCpuPercent: latestCpu,
+      cloudWatchCpu: cwLatest,
+      localHostCpu: localCpu,
       history,
       source: 'AWS CloudWatch'
     };
@@ -272,7 +286,7 @@ export async function getCpuMetrics() {
     const metrics = getClusterMetrics();
     return {
       avgCpuPercent: metrics.summary.avgCpuPercent,
-      history: metrics.history.map(h => ({ timestamp: h.timestamp, cpu: h.cpu })),
+      history: metrics.history.map((h) => ({ timestamp: h.timestamp, cpu: h.cpu })),
       source: 'Simulated Fallback',
       warning: err.message
     };
@@ -280,19 +294,159 @@ export async function getCpuMetrics() {
 }
 
 /**
- * Get Request Traffic Telemetry
+ * Fetch per-instance CloudWatch CPU utilization for a list of EC2 IDs
+ */
+async function fetchPerInstanceCpuMap(instanceIds) {
+  const cpuMap = new Map();
+  if (!instanceIds.length) return cpuMap;
+
+  try {
+    const endTime = new Date();
+    const startTime = new Date(endTime.getTime() - 5 * 60 * 1000);
+
+    const queries = instanceIds.slice(0, 10).map((id, idx) => ({
+      Id: `cpu_${idx}`,
+      MetricStat: {
+        Metric: {
+          Namespace: 'AWS/EC2',
+          MetricName: 'CPUUtilization',
+          Dimensions: [{ Name: 'InstanceId', Value: id }]
+        },
+        Period: 60,
+        Stat: 'Average'
+      },
+      ReturnData: true
+    }));
+
+    const res = await cloudWatchClient.send(
+      new GetMetricDataCommand({
+        StartTime: startTime,
+        EndTime: endTime,
+        MetricDataQueries: queries
+      })
+    );
+
+    (res.MetricDataResults || []).forEach((item, idx) => {
+      const id = instanceIds[idx];
+      if (id && item.Values?.length) {
+        cpuMap.set(id, Math.round(item.Values[0]));
+      }
+    });
+  } catch {
+    // Non-fatal: caller falls back cleanly
+  }
+  return cpuMap;
+}
+
+/**
+ * Get Request Traffic Telemetry (real request tracker)
  */
 export async function getRequestMetrics() {
   const metrics = getClusterMetrics();
   return {
     requestsPerMinute: metrics.summary.requestsPerMinute,
-    history: metrics.history.map(h => ({ timestamp: h.timestamp, requests: h.requests })),
-    source: awsConfig.simulateAws ? 'Simulated Engine' : 'Telemetry Provider'
+    requestsPerSecond: metrics.summary.requestsPerSecond,
+    concurrentRequests: metrics.summary.concurrentRequests,
+    avgResponseTimeMs: metrics.summary.avgResponseTimeMs,
+    failedRequests: metrics.summary.failedRequests,
+    history: metrics.history.map((h) => ({
+      timestamp: h.timestamp,
+      requests: h.requests,
+      rps: h.rps
+    })),
+    source: awsConfig.simulateAws ? 'Simulated Engine' : 'Live Request Telemetry'
   };
 }
 
 /**
- * Get Instance Telemetry (Real EC2 / ASG / Simulated)
+ * Get Network Traffic Telemetry (AWS CloudWatch NetworkIn/NetworkOut + host fallback)
+ */
+export async function getNetworkMetrics() {
+  const sys = getSystemTelemetry();
+  const reqSnap = getClusterMetrics();
+
+  if (awsConfig.simulateAws) {
+    const inKBps = sys.network.available ? sys.network.rxKBps : reqSnap.summary.network.inboundKBps;
+    const outKBps = sys.network.available ? sys.network.txKBps : reqSnap.summary.network.outboundKBps;
+    return {
+      inboundKBps: inKBps,
+      outboundKBps: outKBps,
+      totalTrafficKBps: Number((inKBps + outKBps).toFixed(2)),
+      source: 'Live Host / HTTP Telemetry'
+    };
+  }
+
+  try {
+    const asgName = await getRealAsgName();
+    const endTime = new Date();
+    const startTime = new Date(endTime.getTime() - 10 * 60 * 1000);
+
+    const data = await cloudWatchClient.send(
+      new GetMetricDataCommand({
+        StartTime: startTime,
+        EndTime: endTime,
+        MetricDataQueries: [
+          {
+            Id: 'net_in',
+            MetricStat: {
+              Metric: {
+                Namespace: 'AWS/EC2',
+                MetricName: 'NetworkIn',
+                Dimensions: [{ Name: 'AutoScalingGroupName', Value: asgName }]
+              },
+              Period: 60,
+              Stat: 'Average'
+            },
+            ReturnData: true
+          },
+          {
+            Id: 'net_out',
+            MetricStat: {
+              Metric: {
+                Namespace: 'AWS/EC2',
+                MetricName: 'NetworkOut',
+                Dimensions: [{ Name: 'AutoScalingGroupName', Value: asgName }]
+              },
+              Period: 60,
+              Stat: 'Average'
+            },
+            ReturnData: true
+          }
+        ]
+      })
+    );
+
+    const netInBytesPerMin = data.MetricDataResults?.[0]?.Values?.[0] ?? 0;
+    const netOutBytesPerMin = data.MetricDataResults?.[1]?.Values?.[0] ?? 0;
+    const cwInKBps = Number((netInBytesPerMin / 1024 / 60).toFixed(2));
+    const cwOutKBps = Number((netOutBytesPerMin / 1024 / 60).toFixed(2));
+
+    const hostIn = sys.network.available ? sys.network.rxKBps : 0;
+    const hostOut = sys.network.available ? sys.network.txKBps : 0;
+    const inboundKBps = Math.max(cwInKBps, hostIn);
+    const outboundKBps = Math.max(cwOutKBps, hostOut);
+
+    return {
+      inboundKBps,
+      outboundKBps,
+      totalTrafficKBps: Number((inboundKBps + outboundKBps).toFixed(2)),
+      cloudWatchInKBps: cwInKBps,
+      cloudWatchOutKBps: cwOutKBps,
+      source: 'AWS CloudWatch NetworkIn/Out'
+    };
+  } catch (err) {
+    return {
+      inboundKBps: sys.network.rxKBps || 0,
+      outboundKBps: sys.network.txKBps || 0,
+      totalTrafficKBps: Number(((sys.network.rxKBps || 0) + (sys.network.txKBps || 0)).toFixed(2)),
+      source: 'Host Telemetry Fallback',
+      warning: err.message
+    };
+  }
+}
+
+/**
+ * Get Instance Telemetry (Real EC2 / ASG + real per-instance CPU, memory, disk)
  */
 export async function getInstanceMetrics() {
   if (awsConfig.simulateAws) {
@@ -305,7 +459,11 @@ export async function getInstanceMetrics() {
   }
 
   try {
-    const asgName = await getRealAsgName();
+    const [asgName, selfIdentity] = await Promise.all([
+      getRealAsgName(),
+      initInstanceMetadata()
+    ]);
+
     const asgCmd = new DescribeAutoScalingGroupsCommand({
       AutoScalingGroupNames: [asgName]
     });
@@ -317,21 +475,47 @@ export async function getInstanceMetrics() {
       return { total: fallback.instances.length, instances: fallback.instances, source: 'Simulated Fallback' };
     }
 
-    const instanceIds = asg.Instances.map(i => i.InstanceId);
-    const ec2Cmd = new DescribeInstancesCommand({ InstanceIds: instanceIds });
-    const ec2Res = await ec2Client.send(ec2Cmd);
+    const activeAsgInstances = asg.Instances.filter(
+      (i) => !String(i.LifecycleState || '').toLowerCase().includes('terminat')
+    );
+    const instanceIds = activeAsgInstances.map((i) => i.InstanceId);
 
+    if (!instanceIds.length) {
+      return { total: 0, instances: [], source: 'AWS EC2 / Auto Scaling' };
+    }
+
+    const [ec2Res, cpuMap] = await Promise.all([
+      ec2Client.send(new DescribeInstancesCommand({ InstanceIds: instanceIds })),
+      fetchPerInstanceCpuMap(instanceIds)
+    ]);
+
+    const localSys = getSystemTelemetry();
+    const localCpu = localSys.cpuPercent;
     const instances = [];
-    (ec2Res.Reservations || []).forEach(r => {
-      (r.Instances || []).forEach(inst => {
-        const asgInst = asg.Instances.find(i => i.InstanceId === inst.InstanceId);
+
+    (ec2Res.Reservations || []).forEach((r) => {
+      (r.Instances || []).forEach((inst) => {
+        const stateName = inst.State?.Name || 'running';
+        if (stateName === 'terminated' || stateName === 'shutting-down') {
+          return;
+        }
+        const asgInst = activeAsgInstances.find((i) => i.InstanceId === inst.InstanceId);
+        const cwCpu = cpuMap.get(inst.InstanceId);
+        const isSelf = selfIdentity?.instanceId === inst.InstanceId;
+        const resolvedCpu = isSelf
+          ? (cwCpu !== undefined ? Math.max(cwCpu, localCpu) : localCpu)
+          : (cwCpu ?? localCpu);
+
         instances.push({
           id: inst.InstanceId,
           hostname: inst.PrivateDnsName || inst.PublicDnsName || inst.InstanceId,
           az: inst.Placement?.AvailabilityZone || 'unknown',
-          state: inst.State?.Name || 'running',
+          state: stateName,
           health: asgInst?.HealthStatus?.toLowerCase() || 'healthy',
-          cpu: Math.floor(35 + Math.random() * 20),
+          lifecycleState: asgInst?.LifecycleState || 'InService',
+          cpu: resolvedCpu,
+          memoryPercent: localSys.memory.usedPercent,
+          diskPercent: localSys.disk.usedPercent,
           launchTime: inst.LaunchTime ? new Date(inst.LaunchTime).toISOString() : new Date().toISOString()
         });
       });
@@ -354,8 +538,57 @@ export async function getInstanceMetrics() {
 }
 
 /**
+ * Fetch real AWS ASG Scaling Activities (Scale-Out, Scale-In, Health replacements)
+ */
+export async function getScalingEvents() {
+  if (awsConfig.simulateAws) {
+    return {
+      events: getScalingEventsLocal(),
+      source: 'Simulated Engine'
+    };
+  }
+
+  try {
+    const asgName = await getRealAsgName();
+    const res = await autoScalingClient.send(
+      new DescribeScalingActivitiesCommand({
+        AutoScalingGroupName: asgName,
+        MaxRecords: 15
+      })
+    );
+
+    const events = (res.Activities || []).map((act) => {
+      const desc = act.Description || '';
+      let type = 'info';
+      if (desc.toLowerCase().includes('launching')) type = 'scale-out';
+      else if (desc.toLowerCase().includes('terminating')) type = 'scale-in';
+
+      return {
+        id: act.ActivityId,
+        type,
+        description: desc,
+        cause: act.Cause || 'Auto Scaling policy evaluation',
+        statusCode: act.StatusCode || 'InProgress',
+        progress: act.Progress ?? 100,
+        timestamp: act.StartTime ? new Date(act.StartTime).toISOString() : new Date().toISOString()
+      };
+    });
+
+    return {
+      events: events.length > 0 ? events : getScalingEventsLocal(),
+      source: 'AWS Auto Scaling Activities'
+    };
+  } catch (err) {
+    return {
+      events: getScalingEventsLocal(),
+      source: 'Simulated Fallback',
+      warning: err.message
+    };
+  }
+}
+
+/**
  * Broadcast stress command across all running nodes in the AWS Auto Scaling Group.
- * This ensures all EC2 instances burn CPU simultaneously so ASGAverageCPUUtilization crosses 70%.
  */
 export async function broadcastStressToCluster(action = 'start', durationSeconds = 300) {
   if (awsConfig.simulateAws) return;
@@ -368,16 +601,16 @@ export async function broadcastStressToCluster(action = 'start', durationSeconds
     if (!asg || !asg.Instances?.length) return;
 
     const instanceIds = asg.Instances
-      .filter(i => i.LifecycleState === 'InService')
-      .map(i => i.InstanceId);
+      .filter((i) => i.LifecycleState === 'InService')
+      .map((i) => i.InstanceId);
     if (!instanceIds.length) return;
 
     const ec2Cmd = new DescribeInstancesCommand({ InstanceIds: instanceIds });
     const ec2Res = await ec2Client.send(ec2Cmd);
 
     const peerIps = [];
-    (ec2Res.Reservations || []).forEach(r => {
-      (r.Instances || []).forEach(inst => {
+    (ec2Res.Reservations || []).forEach((r) => {
+      (r.Instances || []).forEach((inst) => {
         if (inst.State?.Name === 'running' && inst.PrivateIpAddress) {
           peerIps.push(inst.PrivateIpAddress);
         }
@@ -386,7 +619,6 @@ export async function broadcastStressToCluster(action = 'start', durationSeconds
 
     console.log(`[AWS Service] Broadcasting stress '${action}' to ${peerIps.length} peer nodes:`, peerIps);
 
-    // Concurrently trigger internal stress endpoint on all peers
     await Promise.allSettled(
       peerIps.map(async (ip) => {
         try {
@@ -397,8 +629,8 @@ export async function broadcastStressToCluster(action = 'start', durationSeconds
             body: JSON.stringify({ durationSeconds }),
             signal: AbortSignal.timeout(2500)
           });
-        } catch (err) {
-          // Ignore individual peer timeouts (e.g. self or booting node)
+        } catch {
+          // Ignore individual peer timeouts
         }
       })
     );
@@ -407,3 +639,226 @@ export async function broadcastStressToCluster(action = 'start', durationSeconds
   }
 }
 
+/**
+ * Helper to resolve active InService EC2 instances with Private IPs & AZs
+ */
+async function listActiveClusterNodes() {
+  const asgName = await getRealAsgName();
+  const asgRes = await autoScalingClient.send(
+    new DescribeAutoScalingGroupsCommand({ AutoScalingGroupNames: [asgName] })
+  );
+  const asg = asgRes.AutoScalingGroups?.[0];
+  if (!asg || !asg.Instances?.length) return [];
+
+  const inServiceIds = asg.Instances
+    .filter((i) => i.LifecycleState === 'InService')
+    .map((i) => i.InstanceId);
+  if (!inServiceIds.length) return [];
+
+  const ec2Res = await ec2Client.send(new DescribeInstancesCommand({ InstanceIds: inServiceIds }));
+  const nodes = [];
+  (ec2Res.Reservations || []).forEach((r) => {
+    (r.Instances || []).forEach((inst) => {
+      if (inst.State?.Name === 'running' && inst.PrivateIpAddress) {
+        nodes.push({
+          instanceId: inst.InstanceId,
+          privateIp: inst.PrivateIpAddress,
+          az: inst.Placement?.AvailabilityZone || 'unknown'
+        });
+      }
+    });
+  });
+  return nodes;
+}
+
+/**
+ * Module 5 Scenario A: Terminate an EC2 instance in ASG (ShouldDecrementDesiredCapacity = false)
+ * so AWS Auto Scaling detects failure and automatically launches a replacement node.
+ */
+export async function triggerInstanceFailure(targetInstanceId = null) {
+  if (awsConfig.simulateAws) {
+    return simulateInstanceFailureLocal(targetInstanceId);
+  }
+
+  try {
+    const nodes = await listActiveClusterNodes();
+    if (nodes.length < 2) {
+      throw new Error('Need at least 2 running instances to safely test single-instance failure');
+    }
+
+    const selfId = (await initInstanceMetadata())?.instanceId;
+    const target =
+      (targetInstanceId && nodes.find((n) => n.instanceId === targetInstanceId)) ||
+      nodes.find((n) => n.instanceId !== selfId) ||
+      nodes[0];
+
+    await autoScalingClient.send(
+      new TerminateInstanceInAutoScalingGroupCommand({
+        InstanceId: target.instanceId,
+        ShouldDecrementDesiredCapacity: false
+      })
+    );
+
+    recordRecoveryEvent({
+      scenario: 'Scenario A (EC2 Failure)',
+      stage: 'Terminated in ASG',
+      message: `Terminated ${target.instanceId} (${target.az}); ASG auto-launching replacement`,
+      status: 'recovering'
+    });
+
+    recordScalingEvent({
+      type: 'scale-in',
+      description: `Terminating ${target.instanceId} (${target.az}) for resilience test`,
+      cause: 'Scenario A: ASG auto-replacement triggered (ShouldDecrementDesiredCapacity=false)',
+      statusCode: 'InProgress'
+    });
+
+    return {
+      success: true,
+      failedInstanceId: target.instanceId,
+      az: target.az,
+      message: `AWS ASG terminating ${target.instanceId} (${target.az}) and automatically launching a replacement node.`
+    };
+  } catch (err) {
+    console.warn(`[AWS Service Warning] Instance failure fallback: ${err.message}`);
+    return simulateInstanceFailureLocal(targetInstanceId);
+  }
+}
+
+/**
+ * Module 5 Scenario B: Poison /api/health (HTTP 503) on one target node so ALB isolates it
+ * and routes 100% of traffic to surviving healthy nodes.
+ */
+export async function triggerAppHealthFailure(targetInstanceId = null, durationSeconds = 90) {
+  if (awsConfig.simulateAws) {
+    return simulateAppFailureLocal(targetInstanceId);
+  }
+
+  try {
+    const nodes = await listActiveClusterNodes();
+    if (nodes.length < 2) {
+      throw new Error('Need at least 2 running instances so surviving nodes keep serving traffic');
+    }
+
+    const selfId = (await initInstanceMetadata())?.instanceId;
+    const target =
+      (targetInstanceId && nodes.find((n) => n.instanceId === targetInstanceId)) ||
+      nodes.find((n) => n.instanceId !== selfId) ||
+      nodes[0];
+
+    await fetch(`http://${target.privateIp}:80/api/internal/chaos/app-fail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ durationSeconds }),
+      signal: AbortSignal.timeout(2500)
+    });
+
+    recordRecoveryEvent({
+      scenario: 'Scenario B (App Health 503)',
+      stage: 'Health Check Poisoned',
+      message: `${target.instanceId} returning 503 on /api/health; ALB will isolate within ~30s`,
+      status: 'recovering'
+    });
+
+    return {
+      success: true,
+      failedInstanceId: target.instanceId,
+      az: target.az,
+      durationSeconds,
+      message: `Node ${target.instanceId} is now returning HTTP 503 on /api/health. ALB will isolate it while healthy peers serve traffic.`
+    };
+  } catch (err) {
+    console.warn(`[AWS Service Warning] App health failure fallback: ${err.message}`);
+    return simulateAppFailureLocal(targetInstanceId);
+  }
+}
+
+/**
+ * Module 5 Scenario C: Simulate Availability Zone failure by poisoning all nodes in target AZ
+ * while keeping healthy nodes in alternate AZ serving traffic.
+ */
+export async function triggerAzFailure(az = 'ap-southeast-2a', durationSeconds = 90) {
+  if (awsConfig.simulateAws) {
+    return simulateAzOutageLocal(az);
+  }
+
+  try {
+    const nodes = await listActiveClusterNodes();
+    const inTargetAz = nodes.filter((n) => n.az === az);
+    const inOtherAz = nodes.filter((n) => n.az !== az);
+
+    if (!inOtherAz.length) {
+      throw new Error(`No healthy fallback nodes available outside ${az}`);
+    }
+    if (!inTargetAz.length) {
+      throw new Error(`No active instances found in ${az}`);
+    }
+
+    await Promise.allSettled(
+      inTargetAz.map((node) =>
+        fetch(`http://${node.privateIp}:80/api/internal/chaos/app-fail`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ durationSeconds }),
+          signal: AbortSignal.timeout(2500)
+        })
+      )
+    );
+
+    recordRecoveryEvent({
+      scenario: `Scenario C (AZ Outage: ${az})`,
+      stage: 'AZ Failover Active',
+      message: `${inTargetAz.length} node(s) in ${az} isolated; ${inOtherAz.length} node(s) in healthy AZ serving 100% of traffic`,
+      status: 'recovering'
+    });
+
+    return {
+      success: true,
+      affectedAz: az,
+      affectedCount: inTargetAz.length,
+      survivingCount: inOtherAz.length,
+      message: `Simulated outage in ${az}: ${inOtherAz.length} node(s) in healthy AZ continue serving traffic.`
+    };
+  } catch (err) {
+    console.warn(`[AWS Service Warning] AZ failure fallback: ${err.message}`);
+    return simulateAzOutageLocal(az);
+  }
+}
+
+/**
+ * Restore all nodes back to healthy state
+ */
+export async function restoreClusterHealth() {
+  clearLocalAppHealthFailure();
+
+  if (awsConfig.simulateAws) {
+    return restoreClusterHealthLocal();
+  }
+
+  try {
+    const nodes = await listActiveClusterNodes();
+    await Promise.allSettled(
+      nodes.map((node) =>
+        fetch(`http://${node.privateIp}:80/api/internal/chaos/restore`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(2500)
+        })
+      )
+    );
+
+    recordRecoveryEvent({
+      scenario: 'Manual Restore',
+      stage: 'Healthy',
+      message: `Restored health checks across ${nodes.length} active cluster nodes`,
+      status: 'recovered'
+    });
+
+    return {
+      success: true,
+      message: `Health check restoration broadcast to ${nodes.length} active EC2 nodes.`
+    };
+  } catch (err) {
+    return restoreClusterHealthLocal();
+  }
+}

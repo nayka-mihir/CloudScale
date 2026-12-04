@@ -1,7 +1,7 @@
-import { 
-  getClusterMetrics, 
-  adjustCapacity, 
-  startStressTest, 
+import {
+  getClusterMetrics,
+  adjustCapacity,
+  startStressTest,
   stopStressTest,
   incrementRequestCount,
   syncRealAwsCluster
@@ -9,21 +9,42 @@ import {
 import * as awsService from '../services/awsService.js';
 import { awsConfig } from '../config/awsConfig.js';
 import { startLocalStress, stopLocalStress } from '../services/cpuStressService.js';
+import { resetRequestTelemetry } from '../services/requestTelemetryService.js';
 
 export const getMetrics = async (req, res) => {
+  let realEvents = null;
+
   if (!awsConfig.simulateAws) {
     try {
-      const realStatus = await awsService.getInfrastructureStatus();
-      const realInst = await awsService.getInstanceMetrics();
-      if (realStatus && realInst?.instances?.length) {
-        syncRealAwsCluster(realStatus, realInst.instances);
+      const [statusRes, instRes, cpuRes, eventsRes, netRes] = await Promise.allSettled([
+        awsService.getInfrastructureStatus(),
+        awsService.getInstanceMetrics(),
+        awsService.getCpuMetrics(),
+        awsService.getScalingEvents(),
+        awsService.getNetworkMetrics()
+      ]);
+
+      const realStatus = statusRes.status === 'fulfilled' ? statusRes.value : null;
+      const realInst = instRes.status === 'fulfilled' ? instRes.value : null;
+      const realCpu = cpuRes.status === 'fulfilled' ? cpuRes.value?.avgCpuPercent : null;
+      const realNetwork = netRes.status === 'fulfilled' ? netRes.value : null;
+      realEvents = eventsRes.status === 'fulfilled' ? eventsRes.value?.events : null;
+
+      if (realStatus || realInst?.instances?.length || typeof realCpu === 'number' || realNetwork) {
+        syncRealAwsCluster(realStatus, realInst?.instances, realCpu, realNetwork);
       }
     } catch (e) {
       console.warn(`[Metrics Sync] Real AWS sync warning: ${e.message}`);
     }
   }
-  const metrics = getClusterMetrics();
+
+  const metrics = getClusterMetrics(realEvents);
   res.status(200).json(metrics);
+};
+
+export const resetMetricsTelemetry = (req, res) => {
+  resetRequestTelemetry();
+  res.status(200).json({ success: true, message: 'Request telemetry counters reset' });
 };
 
 export const updateCapacity = (req, res) => {

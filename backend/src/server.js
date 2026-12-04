@@ -1,8 +1,11 @@
 import app from './app.js';
 import { config } from './config/index.js';
+import { initInstanceMetadata } from './services/instanceService.js';
 
 const PORT = config.port;
 const ADMIN_PORT = config.adminPort;
+
+initInstanceMetadata().catch(() => {});
 
 
 app.listen(PORT, () => {

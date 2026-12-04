@@ -322,7 +322,10 @@ resource "aws_iam_policy" "asg_policy" {
         Action = [
           "autoscaling:DescribeAutoScalingGroups",
           "autoscaling:DescribeAutoScalingInstances",
+          "autoscaling:DescribeScalingActivities",
           "autoscaling:SetDesiredCapacity",
+          "autoscaling:TerminateInstanceInAutoScalingGroup",
+          "autoscaling:SetInstanceHealth",
           "cloudwatch:GetMetricData",
           "cloudwatch:ListMetrics",
           "ec2:DescribeInstances"
@@ -372,11 +375,11 @@ resource "aws_lb_target_group" "tg_80" {
     matcher             = "200"
   }
 
-  # Enable Session Stickiness on Port 80 for consistent browser sessions
+  # Disable sticky cookies on Port 80 so ALB distributes concurrent workloads across all EC2 nodes
   stickiness {
     type            = "lb_cookie"
     cookie_duration = 3600
-    enabled         = true
+    enabled         = false
   }
 
   tags = {
@@ -509,6 +512,13 @@ resource "aws_launch_template" "lt" {
 
   monitoring {
     enabled = true
+  }
+
+  # Allow Docker containers (hop limit = 2) to read real EC2 Instance ID and AZ via IMDSv2
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "optional"
+    http_put_response_hop_limit = 2
   }
 
   # Cloud-Init User Data: Installs Docker, pulls pre-built image from ECR (or builds fallback)
