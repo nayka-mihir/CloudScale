@@ -65,3 +65,14 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background: #334155;
 }
+
+@keyframes cloudscaleFlow {
+  to {
+    stroke-dashoffset: -12;
+  }
+}
+
+.topo-flow-active {
+  stroke-dasharray: 6 6;
+  animation: cloudscaleFlow 1s linear infinite;
+}
