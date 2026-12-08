@@ -10,6 +10,7 @@ import * as awsService from '../services/awsService.js';
 import { awsConfig } from '../config/awsConfig.js';
 import { startLocalStress, stopLocalStress } from '../services/cpuStressService.js';
 import { resetRequestTelemetry } from '../services/requestTelemetryService.js';
+import { publishSnsAlert } from '../services/snsService.js';
 
 export const getMetrics = async (req, res) => {
   let realEvents = null;
@@ -65,6 +66,14 @@ export const startLoadTest = async (req, res) => {
   awsService.broadcastStressToCluster('start', duration);
   // 3. Update in-memory telemetry state
   const result = startStressTest(duration);
+  publishSnsAlert({
+    subject: '[CloudScale ALERT] High CPU Load Test Started Across Cluster',
+    message: `Synthetic CPU stress test started for ${duration}s across all cluster instances. CloudWatch AlarmHigh (>70%) and ASG Target Tracking evaluating scale-out.`,
+    details: {
+      'Stress Duration': `${duration}s`,
+      'Scale-Out Threshold': 'CPU > 70%'
+    }
+  });
   res.status(200).json({
     ...result,
     realStressActive: true,
@@ -80,6 +89,13 @@ export const stopLoadTest = async (req, res) => {
   awsService.broadcastStressToCluster('stop');
   // 3. Update in-memory telemetry state
   const result = stopStressTest();
+  publishSnsAlert({
+    subject: '[CloudScale INFO] CPU Load Test Stopped - Cooldown Active',
+    message: 'Physical CPU stress test stopped across all cluster instances. ASG entering stabilization cooldown.',
+    details: {
+      'Scale-In Threshold': 'CPU < 30%'
+    }
+  });
   res.status(200).json({
     ...result,
     realStressActive: false,

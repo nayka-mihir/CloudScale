@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
   Server, 
   Activity, 
@@ -25,7 +25,8 @@ import {
   Network,
   ShieldAlert,
   RotateCcw,
-  Globe2
+  Globe2,
+  BellRing
 } from 'lucide-react';
 import { 
   XAxis, 
@@ -35,7 +36,8 @@ import {
   ResponsiveContainer, 
   AreaChart, 
   Area,
-  ReferenceArea
+  ReferenceArea,
+  ReferenceLine
 } from 'recharts';
 import { 
   scaleIncrease, 
@@ -45,7 +47,8 @@ import {
   simulateInstanceFailureApi,
   simulateAppFailureApi,
   simulateAzFailureApi,
-  restoreClusterHealthApi
+  restoreClusterHealthApi,
+  sendTestSnsAlertApi
 } from '../services/api';
 
 const SIDEBAR_SECTIONS = [
@@ -90,12 +93,69 @@ const OVERVIEW_METRIC_TABS = {
   }
 };
 
+const getRingColor = (value) => (value > 70 ? '#e11d48' : value > 50 ? '#ea580c' : '#059669');
+
+function RingGauge({ value = 0, color, label }) {
+  const safeVal = Math.min(100, Math.max(0, Number(value) || 0));
+  const dash = (safeVal * 0.942).toFixed(1);
+  return (
+    <div className="relative w-[62px] text-center">
+      <svg viewBox="0 0 36 36" className="w-[62px] h-[62px] mx-auto block">
+        <circle
+          cx="18"
+          cy="18"
+          r="15"
+          fill="none"
+          className="stroke-slate-200 dark:stroke-slate-800"
+          strokeWidth="4"
+        />
+        <circle
+          cx="18"
+          cy="18"
+          r="15"
+          fill="none"
+          stroke={color}
+          strokeWidth="4"
+          strokeLinecap="round"
+          strokeDasharray={`${dash} 94.2`}
+          transform="rotate(-90 18 18)"
+        />
+      </svg>
+      <b className="absolute inset-x-0 top-[20px] font-mono font-semibold text-[11px] text-slate-900 dark:text-slate-100">
+        {Math.round(safeVal)}%
+      </b>
+      <span className="text-[10px] uppercase tracking-[0.06em] text-slate-500 dark:text-slate-400 font-medium block mt-0.5">
+        {label}
+      </span>
+    </div>
+  );
+}
+
 export default function AdminDashboard({ metrics, refreshMetrics, triggerNotification, adminUser, onLogout, onOpenSimulator }) {
   const [actionLoading, setActionLoading] = useState(false);
   const [eventFilter, setEventFilter] = useState('all');
   const [activeSection, setActiveSection] = useState('overview');
   const [overviewMetricTab, setOverviewMetricTab] = useState('cpu');
   const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [activeDrill, setActiveDrill] = useState(null);
+  const drillGenRef = useRef(0);
+  const drillTimersRef = useRef([]);
+
+  const clearDrillTimers = () => {
+    drillTimersRef.current.forEach((id) => clearTimeout(id));
+    drillTimersRef.current = [];
+  };
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      clearDrillTimers();
+    };
+  }, []);
 
   const summary = metrics?.summary || {
     totalInstances: 2,
@@ -225,6 +285,79 @@ export default function AdminDashboard({ metrics, refreshMetrics, triggerNotific
     }
   };
 
+  const runChaosDrill = async (scenarioType, actionFn, label) => {
+    clearDrillTimers();
+    const gen = ++drillGenRef.current;
+    const t0 = Date.now();
+    setActiveDrill({
+      type: scenarioType,
+      busy: true,
+      steps: [
+        { name: 'Injected', t: '0.0' },
+        { name: 'Detected', t: null },
+        { name: 'Rerouted', t: null },
+        { name: 'Replaced', t: null },
+        { name: 'Recovered', t: null }
+      ]
+    });
+
+    setActionLoading(true);
+    try {
+      const res = await actionFn();
+      triggerNotification(res.message || `${label} executed`);
+      refreshMetrics();
+    } catch (err) {
+      if (drillGenRef.current === gen) {
+        setActiveDrill(null);
+      }
+      triggerNotification(err.response?.data?.error || `Failed to run ${label}`);
+      setActionLoading(false);
+      return;
+    } finally {
+      setActionLoading(false);
+    }
+
+    const scheduleStep = (delayMs, stepIdx, isFinal = false) => {
+      const timerId = setTimeout(() => {
+        if (drillGenRef.current !== gen) return;
+        const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+        setActiveDrill((prev) => {
+          if (!prev) return prev;
+          const nextSteps = prev.steps.map((s, i) => (i === stepIdx ? { ...s, t: elapsed } : s));
+          return { ...prev, busy: !isFinal, steps: nextSteps };
+        });
+        if (isFinal) {
+          refreshMetrics();
+        }
+      }, delayMs);
+      drillTimersRef.current.push(timerId);
+    };
+
+    scheduleStep(1800, 1);
+    scheduleStep(3200, 2);
+    scheduleStep(5000, 3);
+    scheduleStep(6500, 4, true);
+  };
+
+  const handleRestoreFleet = () => {
+    drillGenRef.current += 1;
+    clearDrillTimers();
+    setActiveDrill(null);
+    handleChaosAction(() => restoreClusterHealthApi(), 'Restore Healthy Fleet');
+  };
+
+  const handleSendTestAlert = async () => {
+    setActionLoading(true);
+    try {
+      const res = await sendTestSnsAlertApi();
+      triggerNotification(res.message || res.error || 'SNS test alert triggered');
+    } catch (err) {
+      triggerNotification(err.response?.data?.error || 'Failed to dispatch SNS test alert');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-[calc(100vh-4rem)] grid grid-cols-1 md:grid-cols-[78px_1fr]">
       {/* Exact HTML Sidebar Rail: 78px wide on desktop (62px bottom bar on mobile) */}
@@ -338,6 +471,16 @@ export default function AdminDashboard({ metrics, refreshMetrics, triggerNotific
               Load Simulator
             </button>
           )}
+
+          <button
+            onClick={handleSendTestAlert}
+            disabled={actionLoading}
+            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40 shadow-sm"
+            title="Send an immediate AWS SNS email notification with live cluster telemetry"
+          >
+            <BellRing className="w-3.5 h-3.5" />
+            Send Test Alert
+          </button>
 
           <button
             onClick={refreshMetrics}
@@ -693,695 +836,1119 @@ export default function AdminDashboard({ metrics, refreshMetrics, triggerNotific
       </div>
       )}
 
-      {/* SECTION 1: INFRASTRUCTURE MONITORING (COMPUTE) */}
+      {/* SECTION 1: INFRASTRUCTURE MONITORING (COMPUTE) — HTML PROTOTYPE LAYOUT */}
       {activeSection === 'compute' && (
-      <div className="space-y-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2">
-          <Server className="w-4 h-4 text-red-600 dark:text-cyan-400" />
-          Infrastructure Telemetry (EC2 Compute, Memory, Disk &amp; Network)
-        </h2>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">EC2 Count</span>
-              <Server className="w-4 h-4 text-red-600 dark:text-cyan-400" />
-            </div>
-            <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{summary.totalInstances}</div>
-            <div className="text-[10px] text-slate-400 mt-1">Active nodes</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">EC2 Health</span>
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            </div>
-            <div className="text-2xl font-mono font-bold text-emerald-600 dark:text-emerald-400">
-              {summary.healthyInstances}/{summary.totalInstances}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-1">ALB target checks</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">CPU Usage</span>
-              <Cpu className="w-4 h-4 text-rose-500" />
-            </div>
-            <div className={`text-2xl font-mono font-bold ${summary.avgCpuPercent > 70 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'}`}>
-              {summary.avgCpuPercent}%
-            </div>
-            <div className="text-[10px] text-slate-400 mt-1">Status: {summary.cpuStatus || 'NORMAL'}</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Memory</span>
-              <MemoryStick className="w-4 h-4 text-indigo-500" />
-            </div>
-            <div className="text-2xl font-mono font-bold text-indigo-600 dark:text-indigo-400">
-              {summary.memory?.usedPercent ?? 0}%
-            </div>
-            <div className="text-[10px] text-slate-400 mt-1">
-              {summary.memory?.usedMb ?? 0} / {summary.memory?.totalMb ?? 0} MB
-            </div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Disk Usage</span>
-              <HardDrive className="w-4 h-4 text-amber-500" />
-            </div>
-            <div className="text-2xl font-mono font-bold text-amber-600 dark:text-amber-400">
-              {summary.disk?.usedPercent ?? 0}%
-            </div>
-            <div className="text-[10px] text-slate-400 mt-1">
-              {summary.disk?.usedGb ?? 0} / {summary.disk?.totalGb ?? 0} GB
-            </div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Network</span>
-              <Network className="w-4 h-4 text-sky-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-sky-600 dark:text-sky-400">
-              {summary.network?.totalTrafficKBps ?? 0} KB/s
-            </div>
-            <div className="text-[10px] text-slate-400 mt-1">
-              In {summary.network?.inboundKBps ?? 0} / Out {summary.network?.outboundKBps ?? 0}
-            </div>
-          </div>
-        </div>
-      </div>
-      )}
-
-      {/* SECTION 2: APPLICATION MONITORING (TRAFFIC) */}
-      {activeSection === 'traffic' && (
-      <div className="space-y-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2">
-          <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-          Application Telemetry (Requests, Status Codes &amp; Latency)
-        </h2>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Total Reqs</span>
-              <Activity className="w-4 h-4 text-slate-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-slate-900 dark:text-white">
-              {summary.totalRequests ?? 0}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">{summary.requestsPerMinute || 0} req/min</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Successful</span>
-              <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-emerald-600 dark:text-emerald-400">
-              {summary.successfulRequests ?? 0}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">{summary.successRatePercent ?? 100}% success</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Failed Reqs</span>
-              <AlertOctagon className={`w-4 h-4 ${(summary.failedRequests || 0) > 0 ? 'text-rose-500' : 'text-emerald-500'}`} />
-            </div>
-            <div className={`text-xl font-mono font-bold ${(summary.failedRequests || 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-              {summary.failedRequests || 0}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">4xx / 5xx responses</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Req / Sec</span>
-              <Zap className="w-4 h-4 text-sky-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-sky-600 dark:text-sky-400">
-              {summary.requestsPerSecond || 0}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">Live throughput (RPS)</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Response Time</span>
-              <Clock className="w-4 h-4 text-amber-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-amber-600 dark:text-amber-400">
-              {summary.avgResponseTimeMs || 0} ms
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">P95: {summary.p95ResponseTimeMs || 0} ms</div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-1">
-              <span className="text-[11px] uppercase tracking-wider font-semibold">Concurrent</span>
-              <Users className="w-4 h-4 text-indigo-500" />
-            </div>
-            <div className="text-xl font-mono font-bold text-indigo-600 dark:text-indigo-400">
-              {summary.concurrentRequests || 0}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">In-flight connections</div>
-          </div>
-        </div>
-
-        {/* HTTP Status Codes Distribution */}
-        <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
-          <div className="text-xs font-bold text-slate-800 dark:text-slate-200">HTTP Status Code Breakdown</div>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-bold">
-              2xx: {statusBuckets['2xx'] || 0}
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-sky-500/10 border border-sky-500/20 text-sky-600 dark:text-sky-400 font-bold">
-              3xx: {statusBuckets['3xx'] || 0}
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 font-bold">
-              4xx: {statusBuckets['4xx'] || 0}
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 font-bold">
-              5xx: {statusBuckets['5xx'] || 0}
-            </span>
-            {exactStatusCodes.map(([code, count]) => (
-              <span
-                key={code}
-                className="px-2 py-1 rounded-lg bg-[#f8fafc] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-[11px]"
-              >
-                HTTP {code}: <strong>{count}</strong>
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-      )}
-
-      {/* SECTION 3: AUTO SCALING METRICS (SCALING) */}
-      {activeSection === 'scaling' && (
-      <div className="space-y-4">
-        <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2">
-          <Layers className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-          Auto Scaling Capacity &amp; Event Counters
-        </h2>
-
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 sm:gap-4">
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Current</span>
-            <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{summary.currentCapacity ?? summary.totalInstances}</div>
-            <span className="text-[10px] text-slate-400">Running capacity</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Desired</span>
-            <div className="text-2xl font-mono font-bold text-purple-600 dark:text-purple-400">{summary.desiredCapacity}</div>
-            <span className="text-[10px] text-slate-400">Target capacity</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Minimum</span>
-            <div className="text-2xl font-mono font-bold text-slate-700 dark:text-slate-300">{summary.minCapacity}</div>
-            <span className="text-[10px] text-slate-400">Floor bound</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Maximum</span>
-            <div className="text-2xl font-mono font-bold text-slate-700 dark:text-slate-300">{summary.maxCapacity}</div>
-            <span className="text-[10px] text-slate-400">Ceiling bound</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Scaling Evts</span>
-            <div className="text-2xl font-mono font-bold text-indigo-600 dark:text-cyan-400">{summary.totalScalingEvents ?? scalingEvents.length}</div>
-            <span className="text-[10px] text-slate-400">Total activities</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Scale-Out</span>
-            <div className="text-2xl font-mono font-bold text-rose-600 dark:text-rose-400">+{summary.scaleOutEventsCount ?? 0}</div>
-            <span className="text-[10px] text-slate-400">Instances added</span>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 dark:bg-slate-900/80 dark:border-slate-800">
-            <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-500 block mb-1">Scale-In</span>
-            <div className="text-2xl font-mono font-bold text-emerald-600 dark:text-emerald-400">-{summary.scaleInEventsCount ?? 0}</div>
-            <span className="text-[10px] text-slate-400">Instances removed</span>
-          </div>
-        </div>
-      </div>
-      )}
-
-      {/* Real-time Charts Section (Compute & Scaling) */}
-      {(activeSection === 'compute' || activeSection === 'scaling') && (
-      <div className={`grid grid-cols-1 ${activeSection === 'compute' ? 'lg:grid-cols-2' : ''} gap-6`}>
-        {/* CPU Chart */}
-        <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Cpu className="w-4 h-4 text-red-600 dark:text-cyan-400" />
-                Aggregated CPU Utilization (%)
-              </h3>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">Target threshold: 70% (Scale-Out) / 30% (Scale-In)</p>
-            </div>
-            <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-red-600 dark:text-cyan-400">
-              {summary.avgCpuPercent}%
+      <div className="space-y-5">
+        {/* Compute Control Plane Banner */}
+        <div className="p-5 rounded-2xl bg-slate-900 text-slate-100 border border-slate-800 shadow-lg font-mono">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+            <span className="text-xs font-bold tracking-widest text-cyan-400">CLOUDSCALE MONITORING CONTROL PLANE</span>
+            <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+              summary.availabilityStatus === 'Healthy'
+                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+            }`}>
+              Availability: {summary.availabilityStatus || 'Healthy'} ({summary.availabilityPercent ?? 100}%)
             </span>
           </div>
-
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={history}>
-                <defs>
-                  <linearGradient id="cpuGradient" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#dc2626" stopOpacity={0.4}/>
-                    <stop offset="95%" stopColor="#dc2626" stopOpacity={0}/>
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" className="dark:stroke-slate-800" />
-                <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
-                <YAxis domain={[0, 100]} stroke="#94a3b8" fontSize={10} tickLine={false} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
-                />
-                <Area type="monotone" dataKey="cpu" stroke="#dc2626" strokeWidth={2} fillOpacity={1} fill="url(#cpuGradient)" />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Memory, Disk & Network Chart */}
-        {activeSection === 'compute' && (
-        <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Network className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                Memory (%), Disk (%) &amp; Network Traffic (KB/s)
-              </h3>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">Real-time host &amp; CloudWatch infrastructure telemetry</p>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+            <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+              <div className="text-slate-400 text-[10px] mb-1">FLEET SIZE</div>
+              <div className="text-base font-bold text-white">
+                {summary.totalInstances} nodes
+              </div>
             </div>
-            <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-sky-600 dark:text-sky-400">
-              {summary.network?.totalTrafficKBps ?? 0} KB/s
+            <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+              <div className="text-slate-400 text-[10px] mb-1">HEALTHY TARGETS</div>
+              <div className="text-base font-bold text-emerald-400">
+                {summary.healthyInstances} <span className="text-slate-500">/</span> {summary.totalInstances}
+              </div>
+            </div>
+            <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+              <div className="text-slate-400 text-[10px] mb-1">AVG CPU</div>
+              <div className={`text-base font-bold ${summary.avgCpuPercent > 70 ? 'text-rose-400' : 'text-cyan-400'}`}>
+                {summary.avgCpuPercent}%
+              </div>
+            </div>
+            <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+              <div className="text-slate-400 text-[10px] mb-1">AVG MEMORY</div>
+              <div className="text-base font-bold text-cyan-400">
+                {summary.memory?.usedPercent ?? 0}%
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 6 Infrastructure Telemetry Tiles */}
+        <div>
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2 mb-3">
+            <Server className="w-4 h-4 text-rose-600 dark:text-cyan-400" />
+            Infrastructure Telemetry (EC2 Compute, Memory, Disk &amp; Network)
+          </h2>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">EC2 Count</span>
+                <Server className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+              </div>
+              <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{summary.totalInstances}</div>
+              <div className="text-xs text-slate-400 mt-1">Active nodes</div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">EC2 Health</span>
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div className="text-2xl font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                {summary.healthyInstances}/{summary.totalInstances}
+              </div>
+              <div className="text-xs text-slate-400 mt-1">ALB target checks</div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">CPU Usage</span>
+                <Cpu className="w-4 h-4 text-rose-500" />
+              </div>
+              <div className={`text-2xl font-mono font-bold ${summary.avgCpuPercent > 70 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'}`}>
+                {summary.avgCpuPercent}%
+              </div>
+              <div className="text-xs text-slate-400 mt-1">Status: {summary.cpuStatus || 'NORMAL'}</div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">Memory</span>
+                <MemoryStick className="w-4 h-4 text-indigo-500" />
+              </div>
+              <div className="text-2xl font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                {summary.memory?.usedPercent ?? 0}%
+              </div>
+              <div className="text-xs text-slate-400 mt-1">
+                {summary.memory?.usedMb ?? 0} / {summary.memory?.totalMb ?? 0} MB
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">Disk Usage</span>
+                <HardDrive className="w-4 h-4 text-amber-500" />
+              </div>
+              <div className="text-2xl font-mono font-bold text-amber-600 dark:text-amber-400">
+                {summary.disk?.usedPercent ?? 0}%
+              </div>
+              <div className="text-xs text-slate-400 mt-1">
+                {summary.disk?.usedGb ?? 0} / {summary.disk?.totalGb ?? 0} GB
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">Network</span>
+                <Network className="w-4 h-4 text-sky-500" />
+              </div>
+              <div className="text-2xl font-mono font-bold text-sky-600 dark:text-sky-400">
+                {summary.network?.totalTrafficKBps ?? 0} KB/s
+              </div>
+              <div className="text-xs text-slate-400 mt-1">
+                In {summary.network?.inboundKBps ?? 0} / Out {summary.network?.outboundKBps ?? 0}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Clickable Instances Ring-Gauge Cards Grid */}
+        <div>
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2 mb-3">
+            <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Instances</span>
+            <span className="ml-auto text-[11px] font-normal normal-case tracking-normal text-slate-400">
+              Click a card to inspect node telemetry
             </span>
-          </div>
+          </h2>
 
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={history}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" className="dark:stroke-slate-800" />
-                <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
-                <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
-                />
-                <Area type="monotone" dataKey="memory" name="Memory %" stroke="#6366f1" fill="#6366f1" fillOpacity={0.18} />
-                <Area type="monotone" dataKey="disk" name="Disk %" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.12} />
-                <Area type="monotone" dataKey="networkKBps" name="Network KB/s" stroke="#0284c7" fill="#0284c7" fillOpacity={0.18} />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-        )}
-      </div>
-      )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+            {instances.map((inst) => {
+              const isHealthy = inst.health === 'healthy' && inst.state === 'running';
+              const isLaunching = inst.state === 'pending' || inst.state === 'launching';
+              const isSelected = selectedNodeId === inst.id;
+              const cpuVal = Number(inst.cpu ?? 0);
+              const memVal = Number(inst.memoryPercent ?? summary.memory?.usedPercent ?? 0);
+              const diskVal = Number(inst.diskPercent ?? summary.disk?.usedPercent ?? 0);
+              const shortAz = inst.az?.replace('ap-southeast-', '') || inst.az;
 
-      {/* Application Throughput Chart */}
-      {activeSection === 'traffic' && (
-      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-        <div className="flex items-center justify-between mb-4">
-          <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              ALB Request Rate (req/min) &amp; Response Latency (ms)
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">Application throughput routed via ALB listeners</p>
-          </div>
-          <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-indigo-600 dark:text-indigo-400">
-            {summary.requestsPerMinute} req/min ({summary.requestsPerSecond || 0} RPS)
-          </span>
-        </div>
-
-        <div className="h-56 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={history}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" className="dark:stroke-slate-800" />
-              <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
-              <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} />
-              <Tooltip
-                contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
-              />
-              <Area type="monotone" dataKey="requests" name="Req / Min" stroke="#6366f1" strokeWidth={2} fillOpacity={0.2} fill="#6366f1" />
-              <Area type="monotone" dataKey="responseTimeMs" name="Avg Response (ms)" stroke="#f59e0b" strokeWidth={2} fillOpacity={0.15} fill="#f59e0b" />
-            </AreaChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-      )}
-
-      {/* EC2 Instances Inventory Table */}
-      {(activeSection === 'compute' || activeSection === 'chaos') && (
-      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-        <div className="flex items-center justify-between mb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Server className="w-4 h-4 text-red-600 dark:text-cyan-400" />
-              Target Group Instance Health
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Current compute instances attached to ALB Target Group</p>
-          </div>
-          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-            {instances.length} Active Nodes
-          </span>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left font-mono text-xs">
-            <thead>
-              <tr className="border-b border-gray-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                <th className="pb-3 font-medium">Instance ID</th>
-                <th className="pb-3 font-medium">Availability Zone</th>
-                <th className="pb-3 font-medium">State</th>
-                <th className="pb-3 font-medium">Target Health</th>
-                <th className="pb-3 font-medium">CPU</th>
-                <th className="pb-3 font-medium">Memory</th>
-                <th className="pb-3 font-medium">Disk</th>
-                <th className="pb-3 font-medium">Launch Time</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200 dark:divide-slate-800/60">
-              {instances.map((inst) => (
-                <tr
+              return (
+                <button
                   key={inst.id}
+                  type="button"
                   onClick={() => setSelectedNodeId(inst.id)}
-                  className="hover:bg-gray-50 dark:hover:bg-slate-900/40 transition-colors cursor-pointer"
+                  className={`text-left p-3.5 rounded-2xl bg-white border shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 transition-all cursor-pointer ${
+                    isSelected
+                      ? 'border-indigo-500 ring-1 ring-indigo-500/40 dark:border-indigo-400'
+                      : 'border-gray-200/80 hover:border-indigo-500 dark:border-slate-800 dark:hover:border-indigo-400'
+                  }`}
                 >
-                  <td className="py-3 text-red-600 dark:text-cyan-400 font-semibold">{inst.id}</td>
-                  <td className="py-3 text-slate-700 dark:text-slate-300">
-                    <span className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      {inst.az}
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <span className="font-mono text-xs font-semibold text-rose-600 dark:text-rose-400 truncate">
+                      {inst.id}
                     </span>
-                  </td>
-                  <td className={`py-3 flex items-center gap-1.5 ${
-                    inst.state === 'running' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                  }`}>
-                    <span className={`w-1.5 h-1.5 rounded-full ${inst.state === 'running' ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
-                    <span className="capitalize">{inst.state}</span>
-                  </td>
-                  <td className="py-3">
-                    <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
-                      inst.health === 'healthy'
-                        ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400'
-                    }`}>
-                      {inst.health}
-                    </span>
-                  </td>
-                  <td className="py-3 text-slate-800 dark:text-slate-200">
-                    <div className="flex items-center gap-2">
-                      <div className="w-16 bg-gray-200 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                        <div 
-                          className={`h-full ${inst.cpu > 70 ? 'bg-rose-500' : 'bg-cyan-500'}`} 
-                          style={{ width: `${Math.min(100, inst.cpu)}%` }}
-                        ></div>
-                      </div>
-                      <span>{inst.cpu}%</span>
-                    </div>
-                  </td>
-                  <td className="py-3 text-slate-700 dark:text-slate-300">
-                    {inst.memoryPercent ?? summary.memory?.usedPercent ?? 0}%
-                  </td>
-                  <td className="py-3 text-slate-700 dark:text-slate-300">
-                    {inst.diskPercent ?? summary.disk?.usedPercent ?? 0}%
-                  </td>
-                  <td className="py-3 text-slate-500">
-                    {new Date(inst.launchTime).toLocaleTimeString()}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-      )}
-
-      {/* Scaling Rules Quick Reference */}
-      {activeSection === 'scaling' && (
-      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-        <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3 flex items-center gap-2">
-          <Layers className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-          Configured Auto Scaling Policies
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
-          <div className="p-3 rounded-xl bg-[#f8fafc] dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1 font-semibold">Scale-Out Policy</span>
-            <span className="text-red-600 dark:text-rose-400 font-bold">CPU &gt; 70%</span>
-            <span className="text-slate-400 dark:text-slate-500 block text-[10px] mt-1">Action: +1 Instance | 300s cooldown</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#f8fafc] dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1 font-semibold">Scale-In Policy</span>
-            <span className="text-emerald-600 dark:text-emerald-400 font-bold">CPU &lt; 30%</span>
-            <span className="text-slate-400 dark:text-slate-500 block text-[10px] mt-1">Action: -1 Instance | 300s cooldown</span>
-          </div>
-
-          <div className="p-3 rounded-xl bg-[#f8fafc] dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
-            <span className="text-slate-500 dark:text-slate-400 block mb-1 font-semibold">Capacity Bounds</span>
-            <span className="text-indigo-600 dark:text-cyan-400 font-bold">Min: 2 | Desired: {summary.desiredCapacity} | Max: 6</span>
-            <span className="text-slate-400 dark:text-slate-500 block text-[10px] mt-1">Enforces high availability across 2 AZs</span>
-          </div>
-        </div>
-      </div>
-      )}
-
-      {/* Live Auto-Scaling Events Timeline */}
-      {activeSection === 'scaling' && (
-      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 transition-all">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Activity className="w-4 h-4 text-red-600 dark:text-cyan-400" />
-              EC2 Instance Scaling History
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Live scale-out &amp; scale-in triggers from ASG activity history
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5 font-mono text-[11px]">
-            {[
-              { id: 'all', label: `All (${scalingEvents.length})` },
-              { id: 'scale-out', label: `Scale-Out (${summary.scaleOutEventsCount ?? 0})` },
-              { id: 'scale-in', label: `Scale-In (${summary.scaleInEventsCount ?? 0})` }
-            ].map((f) => (
-              <button
-                key={f.id}
-                onClick={() => setEventFilter(f.id)}
-                className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-all ${
-                  eventFilter === f.id
-                    ? 'bg-slate-900 text-white border-slate-900 dark:bg-cyan-500 dark:text-slate-950 dark:border-cyan-500 font-bold'
-                    : 'bg-[#f8fafc] dark:bg-slate-950 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
-          {filteredEvents.length === 0 ? (
-            <div className="text-xs text-slate-500 p-4 text-center">No scaling events matching this filter.</div>
-          ) : (
-            filteredEvents.map((evt) => (
-              <div
-                key={evt.id}
-                className="p-3 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex items-start gap-3"
-              >
-                <div className="mt-0.5 shrink-0">
-                  {evt.type === 'scale-out' ? (
-                    <ArrowUpRight className="w-4 h-4 text-rose-500" />
-                  ) : evt.type === 'scale-in' ? (
-                    <ArrowDownRight className="w-4 h-4 text-emerald-500" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4 text-cyan-500" />
-                  )}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">{evt.description}</span>
-                    <span className="text-[10px] font-mono text-slate-400 shrink-0">
-                      {new Date(evt.timestamp).toLocaleTimeString()}
+                    <span
+                      title={inst.az}
+                      className="text-[11px] font-semibold px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 shrink-0"
+                    >
+                      {shortAz}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{evt.cause}</p>
+
+                  <div className="flex items-center justify-between px-1">
+                    <RingGauge value={cpuVal} color={getRingColor(cpuVal)} label="CPU" />
+                    <RingGauge value={memVal} color="#4f46e5" label="Mem" />
+                    <RingGauge value={diskVal} color="#ea580c" label="Disk" />
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span
+                      className={`font-medium ${
+                        isLaunching
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : isHealthy
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      ● {inst.state === 'terminated' || inst.state === 'dead'
+                        ? 'Terminated'
+                        : isLaunching
+                          ? 'Launching'
+                          : isHealthy
+                            ? 'Healthy'
+                            : 'Unhealthy'}
+                    </span>
+                    <span className="font-mono text-[11px]">
+                      launched {inst.launchTime ? new Date(inst.launchTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Two Side-by-Side Real-time Charts Row (Memory/Disk/Network on Left, Aggregated CPU on Right) */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Memory (%), Disk (%) &amp; Network (KB/s)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Real-time host &amp; CloudWatch infrastructure telemetry
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-sky-600 dark:text-sky-400 shrink-0">
+                {summary.network?.totalTrafficKBps ?? 0} KB/s
+              </span>
+            </div>
+
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={history}>
+                  <CartesianGrid strokeDasharray="3 4" stroke="#e2e8f0" className="dark:stroke-slate-800" />
+                  <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
+                  <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
+                  />
+                  <Area type="monotone" dataKey="memory" name="Memory %" stroke="#4f46e5" fill="#4f46e5" fillOpacity={0.14} strokeWidth={2} />
+                  <Area type="monotone" dataKey="disk" name="Disk %" stroke="#ea580c" fill="#ea580c" fillOpacity={0.12} strokeWidth={2} />
+                  <Area type="monotone" dataKey="networkKBps" name="Network KB/s" stroke="#0284c7" fill="#0284c7" fillOpacity={0.14} strokeWidth={2} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="flex items-center gap-4 text-[11px] text-slate-500 dark:text-slate-400 mt-2">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-[3px] rounded bg-indigo-600 inline-block" />
+                Memory
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-[3px] rounded bg-orange-600 inline-block" />
+                Disk
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-[3px] rounded bg-sky-600 inline-block" />
+                Network
+              </span>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Aggregated CPU utilization (%)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Target threshold: 70% scale-out / 30% scale-in
+                </p>
+              </div>
+              <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-rose-600 dark:text-cyan-400 shrink-0">
+                {summary.avgCpuPercent}%
+              </span>
+            </div>
+
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={history}>
+                  <defs>
+                    <linearGradient id="computeCpuGradient" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#e11d48" stopOpacity={0.32} />
+                      <stop offset="95%" stopColor="#e11d48" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 4" stroke="#e2e8f0" className="dark:stroke-slate-800" />
+                  <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
+                  <YAxis domain={[0, 100]} stroke="#94a3b8" fontSize={10} tickLine={false} />
+                  <ReferenceArea y1={30} y2={70} fill="#10b981" fillOpacity={0.08} />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
+                  />
+                  <Area type="monotone" dataKey="cpu" name="CPU %" stroke="#e11d48" strokeWidth={2} fillOpacity={1} fill="url(#computeCpuGradient)" />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      </div>
+      )}
+
+      {/* SECTION 2: APPLICATION MONITORING (TRAFFIC) — HTML PROTOTYPE LAYOUT */}
+      {activeSection === 'traffic' && (() => {
+        const count2xx = statusBuckets['2xx'] || 0;
+        const count3xx = statusBuckets['3xx'] || 0;
+        const count4xx = statusBuckets['4xx'] || 0;
+        const count5xx = statusBuckets['5xx'] || 0;
+        const totalBucketReqs = count2xx + count3xx + count4xx + count5xx;
+        const pct = (count) => (totalBucketReqs > 0 ? ((count / totalBucketReqs) * 100).toFixed(1) : '0');
+
+        return (
+          <div className="space-y-5">
+            {/* Traffic Control Plane Banner */}
+            <div className="p-5 rounded-2xl bg-slate-900 text-slate-100 border border-slate-800 shadow-lg font-mono">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+                <span className="text-xs font-bold tracking-widest text-cyan-400">CLOUDSCALE MONITORING CONTROL PLANE</span>
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                  summary.availabilityStatus === 'Healthy'
+                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                    : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                }`}>
+                  Availability: {summary.availabilityStatus || 'Healthy'} ({summary.availabilityPercent ?? 100}%)
+                </span>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">TOTAL REQUESTS</div>
+                  <div className="text-base font-bold text-white">
+                    {(summary.totalRequests ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">SUCCESS RATE</div>
+                  <div className="text-base font-bold text-emerald-400">
+                    {summary.successRatePercent ?? 100}%
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">REQUESTS/SEC &amp; RESPONSE</div>
+                  <div className="text-base font-bold text-cyan-400">
+                    {summary.requestsPerSecond || 0} RPS <span className="text-slate-500">|</span> {summary.avgResponseTimeMs || 0}ms
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">5XX ERRORS</div>
+                  <div className={`text-base font-bold ${count5xx > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                    {count5xx}
+                  </div>
                 </div>
               </div>
-            ))
-          )}
-        </div>
-      </div>
-      )}
-
-      {/* SECTION 4: SELF-HEALING INFRASTRUCTURE & MULTI-AZ RESILIENCE (CHAOS LAB) */}
-      {activeSection === 'chaos' && (
-      <div className="p-6 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 space-y-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-200 dark:border-slate-800 pb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-amber-400" />
-              Self-Healing Infrastructure &amp; Failure Testing (Chaos Resilience)
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Inject controlled EC2, Application (503), or Availability Zone failures to verify automated ALB traffic rerouting &amp; ASG recovery
-            </p>
-          </div>
-          <button
-            onClick={() => handleChaosAction(() => restoreClusterHealthApi(), 'Restore Healthy Fleet')}
-            disabled={actionLoading}
-            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Restore Healthy Fleet
-          </button>
-        </div>
-
-        {/* Failure Test Buttons (Scenarios A, B, C) */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="p-4 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex flex-col justify-between gap-3">
-            <div>
-              <div className="text-xs font-bold text-slate-900 dark:text-white">Scenario A — EC2 Instance Failure</div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                Fails/terminates one EC2 instance. ASG detects unhealthy count and launches a replacement node automatically.
-              </p>
             </div>
-            <button
-              onClick={() => handleChaosAction(() => simulateInstanceFailureApi(), 'Scenario A: EC2 Failure')}
-              disabled={actionLoading}
-              className="w-full py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-            >
-              Simulate EC2 Failure
-            </button>
-          </div>
 
-          <div className="p-4 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex flex-col justify-between gap-3">
+            {/* 6 Application Telemetry Tiles */}
             <div>
-              <div className="text-xs font-bold text-slate-900 dark:text-white">Scenario B — Application Health (503)</div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                Poisons <code className="font-mono">/api/health</code> with HTTP 503 on one node. ALB stops routing traffic to it &amp; ASG replaces it.
-              </p>
-            </div>
-            <button
-              onClick={() => handleChaosAction(() => simulateAppFailureApi(), 'Scenario B: App Health 503')}
-              disabled={actionLoading}
-              className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-            >
-              Simulate App Failure (503)
-            </button>
-          </div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2 mb-3">
+                <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                Application Telemetry (Requests, Status Codes &amp; Latency)
+              </h2>
 
-          <div className="p-4 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex flex-col justify-between gap-3">
-            <div>
-              <div className="text-xs font-bold text-slate-900 dark:text-white">Scenario C — Availability Zone Outage</div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                Impair all nodes in <code className="font-mono">ap-southeast-2a</code>. Traffic continues with zero downtime via <code className="font-mono">2b</code>.
-              </p>
-            </div>
-            <button
-              onClick={() => handleChaosAction(() => simulateAzFailureApi('ap-southeast-2a'), 'Scenario C: AZ-2a Outage')}
-              disabled={actionLoading}
-              className="w-full py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-            >
-              Simulate AZ-2a Failure
-            </button>
-          </div>
-        </div>
-
-        {/* Multi-AZ Resilience Split & Self-Healing Recovery Timeline */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Scenario C: Multi-AZ Status */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-              <Globe2 className="w-3.5 h-3.5 text-cyan-500" />
-              Availability Zone Resilience Breakdown
-            </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono text-xs">
-              {Object.entries(azSummary).map(([azName, stats]) => {
-                const isDegraded = stats.unhealthy > 0 || stats.healthy === 0;
-                return (
-                  <div
-                    key={azName}
-                    className={`p-3.5 rounded-xl border ${
-                      isDegraded
-                        ? 'bg-rose-500/5 border-rose-500/30'
-                        : 'bg-[#f8fafc] dark:bg-slate-950 border-slate-200/80 dark:border-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span className="font-bold text-slate-900 dark:text-white">{azName}</span>
-                      <span className={`text-[10px] px-2 py-0.5 rounded font-bold ${
-                        stats.healthy > 0
-                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                      }`}>
-                        {stats.healthy > 0 ? 'SERVING' : 'FAILED OVER'}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Healthy: <strong className="text-emerald-600 dark:text-emerald-400">{stats.healthy}</strong> | Unhealthy:{' '}
-                      <strong className={stats.unhealthy > 0 ? 'text-rose-500' : 'text-slate-400'}>{stats.unhealthy}</strong>
-                    </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Total Reqs</span>
+                    <Activity className="w-4 h-4 text-slate-500" />
                   </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Recovery Timeline */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-emerald-500" />
-              Self-Healing Recovery Log
-            </h4>
-            <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
-              {recoveryTimeline.length === 0 ? (
-                <div className="p-4 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-500 text-center">
-                  No failure drills triggered yet. Use Scenario A, B, or C above to test automated self-healing.
+                  <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">
+                    {(summary.totalRequests ?? 0).toLocaleString()}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">{summary.requestsPerMinute || 0} req/min</div>
                 </div>
-              ) : (
-                recoveryTimeline.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-2.5 rounded-xl bg-[#f8fafc] dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900 dark:text-white">
-                        {item.scenario} ·{' '}
-                        <span className={
-                          item.status === 'recovered'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : item.status === 'failed'
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                        }>
-                          {item.stage}
-                        </span>
-                      </span>
-                      <span className="text-[10px] font-mono text-slate-400">
-                        {new Date(item.timestamp).toLocaleTimeString()}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{item.message}</p>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Successful</span>
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500" />
                   </div>
-                ))
-              )}
+                  <div className="text-2xl font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                    {(summary.successfulRequests ?? 0).toLocaleString()}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">{summary.successRatePercent ?? 100}% success</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Failed Reqs</span>
+                    <AlertOctagon className={`w-4 h-4 ${(summary.failedRequests || 0) > 0 ? 'text-rose-500' : 'text-emerald-500'}`} />
+                  </div>
+                  <div className={`text-2xl font-mono font-bold ${(summary.failedRequests || 0) > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {summary.failedRequests || 0}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">4xx / 5xx responses</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Req / Sec</span>
+                    <Zap className="w-4 h-4 text-sky-500" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-sky-600 dark:text-sky-400">
+                    {summary.requestsPerSecond || 0}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">Live throughput</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Response Time</span>
+                    <Clock className="w-4 h-4 text-amber-500" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-amber-600 dark:text-amber-400">
+                    {summary.avgResponseTimeMs || 0} ms
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">Avg latency</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Concurrent</span>
+                    <Users className="w-4 h-4 text-indigo-500" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                    {summary.concurrentRequests || 0}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-1">In-flight connections</div>
+                </div>
+              </div>
+            </div>
+
+            {/* HTTP Status Code Breakdown Stacked Bar */}
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  HTTP status code breakdown
+                </h4>
+                {exactStatusCodes.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                    {exactStatusCodes.map(([code, count]) => (
+                      <span
+                        key={code}
+                        className="px-2 py-0.5 rounded bg-[#f8fafc] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+                      >
+                        HTTP {code}: <strong>{count}</strong>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="h-3 rounded-[7px] overflow-hidden flex my-3 bg-slate-200 dark:bg-slate-800">
+                <div style={{ width: `${pct(count2xx)}%`, backgroundColor: '#059669' }} className="h-full transition-all duration-300" />
+                <div style={{ width: `${pct(count3xx)}%`, backgroundColor: '#0284c7' }} className="h-full transition-all duration-300" />
+                <div style={{ width: `${pct(count4xx)}%`, backgroundColor: '#ea580c' }} className="h-full transition-all duration-300" />
+                <div style={{ width: `${pct(count5xx)}%`, backgroundColor: '#e11d48' }} className="h-full transition-all duration-300" />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 text-xs font-mono text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-[3px] rounded bg-emerald-600 inline-block" />
+                  2xx {count2xx.toLocaleString()}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-[3px] rounded bg-sky-600 inline-block" />
+                  3xx {count3xx.toLocaleString()}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-[3px] rounded bg-orange-600 inline-block" />
+                  4xx {count4xx.toLocaleString()}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-[3px] rounded bg-rose-600 inline-block" />
+                  5xx {count5xx.toLocaleString()}
+                </span>
+              </div>
+            </div>
+
+            {/* Two Side-by-Side Real-Time Charts: Request Rate (req/s) & Response Latency (ms) */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+                <div className="flex items-start justify-between gap-2 mb-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Request rate (req/s)
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Routed via ALB listeners
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-indigo-600 dark:text-indigo-400 shrink-0">
+                    {summary.requestsPerSecond || 0} RPS
+                  </span>
+                </div>
+
+                <div className="h-56 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={history}>
+                      <defs>
+                        <linearGradient id="trafficRpsGradient" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#4f46e5" stopOpacity={0.28} />
+                          <stop offset="95%" stopColor="#4f46e5" stopOpacity={0.02} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 4" stroke="#e2e8f0" className="dark:stroke-slate-800" />
+                      <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
+                      <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} />
+                      <Tooltip
+                        contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
+                      />
+                      <Area type="monotone" dataKey="rps" name="Req / Sec" stroke="#4f46e5" strokeWidth={2} fillOpacity={1} fill="url(#trafficRpsGradient)" />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+                <div className="flex items-start justify-between gap-2 mb-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Response latency (ms)
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      P95 {summary.p95ResponseTimeMs || 0} ms
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-amber-600 dark:text-amber-400 shrink-0">
+                    {summary.avgResponseTimeMs || 0} ms
+                  </span>
+                </div>
+
+                <div className="h-56 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={history}>
+                      <defs>
+                        <linearGradient id="trafficLatencyGradient" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor="#ea580c" stopOpacity={0.28} />
+                          <stop offset="95%" stopColor="#ea580c" stopOpacity={0.02} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 4" stroke="#e2e8f0" className="dark:stroke-slate-800" />
+                      <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
+                      <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} />
+                      <Tooltip
+                        contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
+                      />
+                      <Area type="monotone" dataKey="responseTimeMs" name="Latency (ms)" stroke="#ea580c" strokeWidth={2} fillOpacity={1} fill="url(#trafficLatencyGradient)" />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-      </div>
-      )}
+        );
+      })()}
+
+      {/* SECTION 3: AUTO SCALING METRICS (SCALING) — HTML PROTOTYPE LAYOUT */}
+      {activeSection === 'scaling' && (() => {
+        const runningCapacity = summary.currentCapacity ?? summary.totalInstances ?? 0;
+        const desiredCapacity = summary.desiredCapacity ?? runningCapacity;
+        const minCapacity = summary.minCapacity ?? 2;
+        const maxCapacity = summary.maxCapacity ?? 6;
+        const avgCpu = Number(summary.avgCpuPercent ?? 0);
+        const totalEvts = summary.totalScalingEvents ?? scalingEvents.length;
+        const scaleOutCount = summary.scaleOutEventsCount ?? scalingEvents.filter((e) => e.type === 'scale-out').length;
+        const scaleInCount = summary.scaleInEventsCount ?? scalingEvents.filter((e) => e.type === 'scale-in').length;
+
+        const cooldownTotalSec = 300;
+        const latestScaleEvt = scalingEvents[0];
+        const latestScaleMs = latestScaleEvt?.timestamp ? new Date(latestScaleEvt.timestamp).getTime() : 0;
+        const elapsedSinceScaleSec = latestScaleMs > 0 && nowMs >= latestScaleMs
+          ? Math.floor((nowMs - latestScaleMs) / 1000)
+          : cooldownTotalSec;
+        const cooldownRemainingSec = summary.cooldownRemainingSeconds != null
+          ? Math.max(0, Math.min(cooldownTotalSec, Number(summary.cooldownRemainingSeconds)))
+          : elapsedSinceScaleSec < cooldownTotalSec
+            ? cooldownTotalSec - elapsedSinceScaleSec
+            : 0;
+        const cooldownDashOffset = 163 * (1 - cooldownRemainingSec / cooldownTotalSec);
+
+        // Map scaling events onto matching history timestamps for dashed vertical markers
+        const eventMarkers = history.length > 0
+          ? scalingEvents
+              .map((evt) => {
+                if (!evt.timestamp) return null;
+                const evtMs = new Date(evt.timestamp).getTime();
+                if (Number.isNaN(evtMs)) return null;
+                const evtTimeStr = new Date(evtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                const evtShortStr = new Date(evtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const match = history.find((pt) => pt.timestamp === evtTimeStr || pt.timestamp === evtShortStr);
+                return match ? { id: evt.id, x: match.timestamp, type: evt.type } : null;
+              })
+              .filter(Boolean)
+          : [];
+
+        const capacitySlots = Array.from({ length: maxCapacity }, (_, idx) => idx);
+
+        return (
+          <div className="space-y-5">
+            {/* Scaling Control Plane Banner */}
+            <div className="p-5 rounded-2xl bg-slate-900 text-slate-100 border border-slate-800 shadow-lg font-mono">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+                <span className="text-xs font-bold tracking-widest text-cyan-400">CLOUDSCALE MONITORING CONTROL PLANE</span>
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                  summary.availabilityStatus === 'Healthy'
+                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                    : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                }`}>
+                  Availability: {summary.availabilityStatus || 'Healthy'} ({summary.availabilityPercent ?? 100}%)
+                </span>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">CURRENT / DESIRED</div>
+                  <div className="text-base font-bold text-white">
+                    {runningCapacity} <span className="text-slate-500">/</span> {desiredCapacity}
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">MIN / MAX</div>
+                  <div className="text-base font-bold text-white">
+                    {minCapacity} <span className="text-slate-500">/</span> {maxCapacity}
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">SCALE-OUT / IN</div>
+                  <div className="text-base font-bold">
+                    <span className="text-rose-400">+{scaleOutCount}</span>
+                    <span className="text-slate-500"> / </span>
+                    <span className="text-emerald-400">&minus;{scaleInCount}</span>
+                  </div>
+                </div>
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="text-slate-400 text-[10px] mb-1">COOLDOWN</div>
+                  <div className={`text-base font-bold ${cooldownRemainingSec > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                    {cooldownRemainingSec > 0 ? `${cooldownRemainingSec}s` : 'Ready'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 7 Auto Scaling Capacity & Event Counter Tiles */}
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2 mb-3">
+                <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                Auto Scaling Capacity &amp; Event Counters
+              </h2>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3.5">
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Current</span>
+                    <Layers className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{runningCapacity}</div>
+                  <div className="text-xs text-slate-400 mt-1">Running capacity</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Desired</span>
+                    <Layers className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-fuchsia-700 dark:text-fuchsia-400">{desiredCapacity}</div>
+                  <div className="text-xs text-slate-400 mt-1">Target capacity</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Minimum</span>
+                    <Layers className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{minCapacity}</div>
+                  <div className="text-xs text-slate-400 mt-1">Floor bound</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Maximum</span>
+                    <Layers className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-slate-900 dark:text-white">{maxCapacity}</div>
+                  <div className="text-xs text-slate-400 mt-1">Ceiling bound</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Scaling Evts</span>
+                    <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-indigo-600 dark:text-indigo-400">{totalEvts}</div>
+                  <div className="text-xs text-slate-400 mt-1">Total activities</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Scale-Out</span>
+                    <ArrowUpRight className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-rose-600 dark:text-rose-400">+{scaleOutCount}</div>
+                  <div className="text-xs text-slate-400 mt-1">Instances added</div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold">Scale-In</span>
+                    <ArrowDownRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  </div>
+                  <div className="text-2xl font-mono font-bold text-emerald-600 dark:text-emerald-400">&minus;{scaleInCount}</div>
+                  <div className="text-xs text-slate-400 mt-1">Instances removed</div>
+                </div>
+              </div>
+            </div>
+
+            {/* 3-Card Middle Row: CPU Against Thresholds / Capacity Slots / Cooldown Ring */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+              {/* CPU against thresholds */}
+              <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">CPU against thresholds</h4>
+                <span className="text-xs text-slate-500 dark:text-slate-400">Average CPU is {avgCpu.toFixed(0)}%</span>
+
+                <div className="relative flex h-[14px] rounded-[9px] overflow-visible my-5">
+                  <div className="w-[30%] h-full rounded-l-[9px] bg-emerald-600/50 dark:bg-emerald-500/45" />
+                  <div className="w-[40%] h-full bg-slate-200 dark:bg-slate-800" />
+                  <div className="w-[30%] h-full rounded-r-[9px] bg-rose-600/50 dark:bg-rose-500/45" />
+                  <div
+                    className="absolute -top-[5px] -bottom-[5px] w-[3px] rounded-xs bg-slate-900 dark:bg-slate-100 transition-all duration-500"
+                    style={{ left: `${Math.min(98, Math.max(0, avgCpu))}%` }}
+                  />
+                </div>
+
+                <div className="flex justify-between font-mono text-[11px] text-slate-500 dark:text-slate-400 mt-auto">
+                  <span>0</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">30 scale-in</span>
+                  <span className="text-rose-600 dark:text-rose-400">70 scale-out</span>
+                  <span>100</span>
+                </div>
+              </div>
+
+              {/* Capacity slot visualizer */}
+              <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">Capacity</h4>
+                <span className="text-xs text-slate-500 dark:text-slate-400">Outlined = minimum, filled = running</span>
+
+                <div className="flex gap-1.5 my-3.5">
+                  {capacitySlots.map((slotIdx) => {
+                    const isFilled = slotIdx < runningCapacity;
+                    const isMinSlot = !isFilled && slotIdx < minCapacity;
+                    return (
+                      <div
+                        key={slotIdx}
+                        className={`flex-1 h-[30px] rounded-lg transition-colors ${
+                          isFilled
+                            ? 'bg-indigo-600 dark:bg-indigo-500'
+                            : isMinSlot
+                              ? 'border-2 border-indigo-600 dark:border-indigo-400'
+                              : 'border border-dashed border-slate-300 dark:border-slate-700'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+
+                <span className="text-xs text-slate-500 dark:text-slate-400 mt-auto">
+                  Max {maxCapacity} · {runningCapacity} running
+                </span>
+              </div>
+
+              {/* Cooldown SVG Ring */}
+              <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-row items-center gap-[18px]">
+                <svg width="76" height="76" viewBox="0 0 64 64" className="shrink-0">
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="26"
+                    fill="none"
+                    className="stroke-slate-200 dark:stroke-slate-800"
+                    strokeWidth="6"
+                  />
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="26"
+                    fill="none"
+                    className="stroke-indigo-600 dark:stroke-indigo-400 transition-all duration-500"
+                    strokeWidth="6"
+                    strokeLinecap="round"
+                    strokeDasharray="163"
+                    strokeDashoffset={cooldownDashOffset}
+                    transform="rotate(-90 32 32)"
+                  />
+                </svg>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">Cooldown</h4>
+                  <div className="font-mono text-[22px] font-bold text-slate-900 dark:text-white">
+                    {cooldownRemainingSec}s{' '}
+                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">/ {cooldownTotalSec}s</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* CPU with scaling events Chart */}
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800 flex flex-col">
+              <div className="flex items-start justify-between gap-2 mb-2">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">CPU with scaling events</h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    <span className="text-rose-600 dark:text-rose-400 font-medium">Dashed red</span> = scale-out &middot;{' '}
+                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">dashed green</span> = scale-in
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold px-2.5 py-1 bg-[#f8fafc] dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800 text-indigo-600 dark:text-indigo-400 shrink-0">
+                  {avgCpu}%
+                </span>
+              </div>
+
+              <div className="h-52 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={history}>
+                    <defs>
+                      <linearGradient id="scalingCpuGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#4f46e5" stopOpacity={0.28} />
+                        <stop offset="95%" stopColor="#4f46e5" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 4" stroke="#e2e8f0" className="dark:stroke-slate-800" />
+                    <XAxis dataKey="timestamp" stroke="#94a3b8" fontSize={10} tickLine={false} />
+                    <YAxis domain={[0, 100]} stroke="#94a3b8" fontSize={10} tickLine={false} />
+                    <ReferenceArea y1={30} y2={70} fill="#10b981" fillOpacity={0.08} />
+                    {eventMarkers.map((m) => (
+                      <ReferenceLine
+                        key={m.id}
+                        x={m.x}
+                        stroke={m.type === 'scale-out' ? '#e11d48' : '#059669'}
+                        strokeDasharray="3 3"
+                      />
+                    ))}
+                    <Tooltip
+                      contentStyle={{ backgroundColor: '#ffffff', borderColor: '#e2e8f0', borderRadius: '8px', fontSize: '12px', color: '#0f172a' }}
+                    />
+                    <Area type="monotone" dataKey="cpu" name="CPU %" stroke="#4f46e5" strokeWidth={2} fillOpacity={1} fill="url(#scalingCpuGrad)" />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* EC2 instance scaling history */}
+            <div className="p-4 rounded-2xl bg-white border border-gray-200/80 shadow-[0_2px_12px_-2px_rgba(0,0,0,0.04)] dark:bg-slate-900/80 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 mb-3">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">EC2 instance scaling history</h4>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Scale-out and scale-in triggers from ASG activity
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 ml-auto font-mono text-[11px] font-semibold">
+                  {[
+                    { id: 'all', label: `All (${scalingEvents.length})` },
+                    { id: 'scale-out', label: `Scale-Out (${scaleOutCount})` },
+                    { id: 'scale-in', label: `Scale-In (${scaleInCount})` }
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => setEventFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
+                        eventFilter === f.id
+                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-950 dark:border-slate-100'
+                          : 'bg-slate-100 dark:bg-slate-800/80 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5 max-h-[340px] overflow-y-auto pr-0.5">
+                {filteredEvents.length === 0 ? (
+                  <div className="text-xs text-slate-500 p-4 text-center">No scaling events matching this filter.</div>
+                ) : (
+                  filteredEvents.map((evt) => (
+                    <div
+                      key={evt.id}
+                      className="flex gap-3 bg-slate-100/80 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 rounded-xl px-3 py-2.5"
+                    >
+                      <span className="shrink-0 mt-0.5">
+                        {evt.type === 'scale-out' ? (
+                          <ArrowUpRight className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                        ) : evt.type === 'scale-in' ? (
+                          <ArrowDownRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 text-cyan-500" />
+                        )}
+                      </span>
+                      <div className="min-w-0">
+                        <b className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 block">
+                          {evt.description}
+                        </b>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{evt.cause}</p>
+                      </div>
+                      <span className="ml-auto font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                        {new Date(evt.timestamp).toLocaleTimeString([], { hour12: true })}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+
+      {/* SECTION 4: SELF-HEALING INFRASTRUCTURE & MULTI-AZ RESILIENCE (CHAOS LAB) — HTML PROTOTYPE LAYOUT */}
+      {activeSection === 'chaos' && (() => {
+        const drillBusy = actionLoading || Boolean(activeDrill?.busy);
+        const totalRecoveryTime = activeDrill?.steps?.[4]?.t ? `${activeDrill.steps[4].t}s` : '—';
+        const orderedAzEntries = ['ap-southeast-2a', 'ap-southeast-2b'].map((azName) => [
+          azName,
+          azSummary[azName] || { total: 0, healthy: 0, unhealthy: 0 }
+        ]);
+
+        return (
+          <div className="space-y-4">
+            {/* Top Scenarios Panel */}
+            <div className="p-4 rounded-2xl bg-white border border-[#e5e9f0] shadow-[0_1px_2px_rgba(15,23,42,.05)] dark:bg-[#0f1626] dark:border-[#1f2b40] dark:shadow-none">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3.5">
+                <div>
+                  <h4 className="text-sm font-bold text-[#0f172a] dark:text-[#e8eef8] flex items-center gap-2">
+                    <ShieldAlert className="w-[18px] h-[18px] text-[#e11d48] dark:text-[#fb5877]" />
+                    Self-healing infrastructure &amp; failure testing
+                  </h4>
+                  <span className="text-xs text-[#64748b] dark:text-[#8190a8]">
+                    Failures are simulated; recovery is automatic
+                  </span>
+                </div>
+
+                <button
+                  onClick={handleRestoreFleet}
+                  disabled={actionLoading}
+                  className="px-3 py-1.5 rounded-[10px] bg-[#059669] hover:bg-[#047857] dark:bg-[#10c48a] dark:hover:bg-[#059669] border border-[#059669] dark:border-[#10c48a] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Restore healthy fleet
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                <div className="bg-[#f1f4f9] dark:bg-[#162033] border border-[#e5e9f0] dark:border-[#1f2b40] rounded-[14px] p-3.5 flex flex-col">
+                  <b className="text-[13px] font-bold text-[#0f172a] dark:text-[#e8eef8]">
+                    Scenario A — EC2 instance failure
+                  </b>
+                  <p className="text-xs text-[#64748b] dark:text-[#8190a8] mt-1 mb-3.5">
+                    Terminates one EC2 instance. ASG detects the unhealthy count and launches a replacement node.
+                  </p>
+                  <button
+                    onClick={() => runChaosDrill('A', () => simulateInstanceFailureApi(), 'Scenario A: EC2 Failure')}
+                    disabled={drillBusy}
+                    className="mt-auto w-full py-2.5 px-3 rounded-[10px] bg-[#e11d48] hover:bg-[#be123c] dark:bg-[#fb5877] dark:hover:bg-[#e11d48] text-white font-semibold text-[13px] text-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    Simulate EC2 failure
+                  </button>
+                </div>
+
+                <div className="bg-[#f1f4f9] dark:bg-[#162033] border border-[#e5e9f0] dark:border-[#1f2b40] rounded-[14px] p-3.5 flex flex-col">
+                  <b className="text-[13px] font-bold text-[#0f172a] dark:text-[#e8eef8]">
+                    Scenario B — Application health (503)
+                  </b>
+                  <p className="text-xs text-[#64748b] dark:text-[#8190a8] mt-1 mb-3.5">
+                    Poisons <code className="font-mono">/api/health</code> with HTTP 503 on one node. ALB stops routing traffic to it and ASG replaces it.
+                  </p>
+                  <button
+                    onClick={() => runChaosDrill('B', () => simulateAppFailureApi(), 'Scenario B: App Health 503')}
+                    disabled={drillBusy}
+                    className="mt-auto w-full py-2.5 px-3 rounded-[10px] bg-[#ea580c] hover:bg-[#c2410c] dark:bg-[#f59e0b] dark:hover:bg-[#d97706] text-white font-semibold text-[13px] text-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    Simulate app failure (503)
+                  </button>
+                </div>
+
+                <div className="bg-[#f1f4f9] dark:bg-[#162033] border border-[#e5e9f0] dark:border-[#1f2b40] rounded-[14px] p-3.5 flex flex-col">
+                  <b className="text-[13px] font-bold text-[#0f172a] dark:text-[#e8eef8]">
+                    Scenario C — Availability zone outage
+                  </b>
+                  <p className="text-xs text-[#64748b] dark:text-[#8190a8] mt-1 mb-3.5">
+                    Impairs every node in ap-southeast-2a. Traffic continues with zero downtime via 2b.
+                  </p>
+                  <button
+                    onClick={() => runChaosDrill('C', () => simulateAzFailureApi('ap-southeast-2a'), 'Scenario C: AZ-2a Outage')}
+                    disabled={drillBusy}
+                    className="mt-auto w-full py-2.5 px-3 rounded-[10px] bg-[#4f46e5] hover:bg-[#4338ca] dark:bg-[#818cf8] dark:hover:bg-[#6366f1] text-white font-semibold text-[13px] text-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    Simulate AZ-2a failure
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Middle 2-Column Row: Recovery Timeline & Availability Zone Resilience */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+              {/* Recovery timeline */}
+              <div className="p-4 rounded-2xl bg-white border border-[#e5e9f0] shadow-[0_1px_2px_rgba(15,23,42,.05)] dark:bg-[#0f1626] dark:border-[#1f2b40] dark:shadow-none flex flex-col">
+                <h4 className="text-sm font-bold text-[#0f172a] dark:text-[#e8eef8] mb-0.5">
+                  Recovery timeline
+                </h4>
+
+                <div className="flex gap-1.5 flex-wrap mt-2 mb-2.5">
+                  {activeDrill ? (
+                    activeDrill.steps.map((step) => {
+                      const isDone = step.t != null;
+                      return (
+                        <div
+                          key={step.name}
+                          className={`flex-1 min-w-[90px] border-t-[3px] pt-2 flex flex-col gap-0.5 text-xs ${
+                            isDone
+                              ? 'border-[#059669] dark:border-[#10c48a] text-[#0f172a] dark:text-[#e8eef8]'
+                              : 'border-[#e5e9f0] dark:border-[#1f2b40] text-[#64748b] dark:text-[#8190a8]'
+                          }`}
+                        >
+                          <b className="font-semibold">{step.name}</b>
+                          <span className="font-mono text-[11px]">{isDone ? `+${step.t}s` : '…'}</span>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <span className="text-xs text-[#64748b] dark:text-[#8190a8]">
+                      No failure drills yet. Run a scenario above.
+                    </span>
+                  )}
+                </div>
+
+                <span className="text-xs text-[#64748b] dark:text-[#8190a8] mt-auto">
+                  Total recovery time
+                </span>
+                <div className="font-mono text-[44px] leading-tight font-bold text-[#059669] dark:text-[#10c48a]">
+                  {totalRecoveryTime}
+                </div>
+              </div>
+
+              {/* Availability zone resilience */}
+              <div className="p-4 rounded-2xl bg-white border border-[#e5e9f0] shadow-[0_1px_2px_rgba(15,23,42,.05)] dark:bg-[#0f1626] dark:border-[#1f2b40] dark:shadow-none">
+                <div className="flex items-center gap-2 text-xs uppercase tracking-[0.08em] font-bold text-[#64748b] dark:text-[#8190a8] mb-3">
+                  <Globe2 className="w-4 h-4 text-[#059669] dark:text-[#10c48a]" />
+                  <span>Availability zone resilience</span>
+                </div>
+
+                <div className="space-y-2">
+                  {orderedAzEntries.map(([azName, stats]) => {
+                    const totalInAz = stats.total ?? stats.healthy + stats.unhealthy;
+                    const healthyInAz = stats.healthy ?? 0;
+                    const unhealthyInAz = stats.unhealthy ?? Math.max(0, totalInAz - healthyInAz);
+                    const allHealthy = totalInAz > 0 && healthyInAz === totalInAz;
+                    const someHealthy = healthyInAz > 0 && healthyInAz < totalInAz;
+
+                    const badgeClasses = allHealthy
+                      ? 'border-[#059669]/30 bg-[#059669]/10 text-[#059669] dark:border-[#10c48a]/30 dark:bg-[#10c48a]/10 dark:text-[#10c48a]'
+                      : someHealthy
+                        ? 'border-[#ea580c]/30 bg-[#ea580c]/10 text-[#ea580c] dark:border-[#f59e0b]/30 dark:bg-[#f59e0b]/10 dark:text-[#f59e0b]'
+                        : 'border-[#e11d48]/30 bg-[#e11d48]/10 text-[#e11d48] dark:border-[#fb5877]/30 dark:bg-[#fb5877]/10 dark:text-[#fb5877]';
+
+                    const badgeLabel = allHealthy ? 'SERVING' : someHealthy ? 'DEGRADED' : 'DOWN';
+
+                    return (
+                      <div
+                        key={azName}
+                        className="flex justify-between items-center border border-[#e5e9f0] dark:border-[#1f2b40] rounded-xl px-3.5 py-3"
+                      >
+                        <div>
+                          <div className="font-mono font-semibold text-sm text-[#0f172a] dark:text-[#e8eef8]">
+                            {azName}
+                          </div>
+                          <span className="text-xs text-[#64748b] dark:text-[#8190a8]">
+                            Healthy {healthyInAz} | Unhealthy {unhealthyInAz}
+                          </span>
+                        </div>
+                        <span className={`px-3 py-1 rounded-full border font-mono text-xs font-semibold ${badgeClasses}`}>
+                          {badgeLabel}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Self-healing recovery log */}
+            <div className="p-4 rounded-2xl bg-white border border-[#e5e9f0] shadow-[0_1px_2px_rgba(15,23,42,.05)] dark:bg-[#0f1626] dark:border-[#1f2b40] dark:shadow-none">
+              <div className="flex items-center gap-2 text-xs uppercase tracking-[0.08em] font-bold text-[#64748b] dark:text-[#8190a8] mb-3">
+                <Activity className="w-4 h-4 text-[#059669] dark:text-[#10c48a]" />
+                <span>Self-healing recovery log</span>
+              </div>
+
+              <div className="flex flex-col gap-1.5 max-h-[260px] overflow-y-auto pr-0.5">
+                {recoveryTimeline.length === 0 ? (
+                  <span className="text-xs text-[#64748b] dark:text-[#8190a8]">
+                    No events yet
+                  </span>
+                ) : (
+                  recoveryTimeline.map((item) => {
+                    const dotColor =
+                      item.status === 'failed'
+                        ? 'bg-[#e11d48] dark:bg-[#fb5877]'
+                        : item.status === 'recovered'
+                          ? 'bg-[#059669] dark:bg-[#10c48a]'
+                          : 'bg-[#ea580c] dark:bg-[#f59e0b]';
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex items-start gap-2 text-xs bg-[#f1f4f9] dark:bg-[#162033] rounded-[10px] px-2.5 py-2"
+                      >
+                        <span className={`w-[7px] h-[7px] rounded-full mt-1.5 shrink-0 ${dotColor}`} />
+                        <span className="font-mono text-[11px] text-[#64748b] dark:text-[#8190a8] shrink-0">
+                          {new Date(item.timestamp).toLocaleTimeString([], { hour12: false })}
+                        </span>
+                        <span className="text-[#0f172a] dark:text-[#e8eef8]">
+                          {item.scenario}: {item.message}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
         </div>
       </div>
 

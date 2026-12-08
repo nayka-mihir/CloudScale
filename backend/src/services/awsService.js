@@ -30,6 +30,7 @@ import {
   clearLocalAppHealthFailure,
   recordRecoveryEvent
 } from './chaosService.js';
+import { publishSnsAlert } from './snsService.js';
 
 let cachedAsgName = process.env.AWS_ASG_NAME || '';
 
@@ -154,6 +155,17 @@ export async function scaleUp() {
 
     adjustCapacity('increase');
 
+    publishSnsAlert({
+      subject: `[CloudScale SCALE-OUT] ASG Desired Capacity Increased to ${nextDesired}`,
+      message: `Auto Scaling Group "${asgName}" scaled out from ${currentDesired} to ${nextDesired} EC2 instances.`,
+      details: {
+        ASG: asgName,
+        'Previous Capacity': currentDesired,
+        'New Desired Capacity': nextDesired,
+        'Max Capacity': maxCapacity
+      }
+    });
+
     return {
       success: true,
       desiredCapacity: nextDesired,
@@ -206,6 +218,17 @@ export async function scaleDown() {
     await autoScalingClient.send(updateCmd);
 
     adjustCapacity('decrease');
+
+    publishSnsAlert({
+      subject: `[CloudScale SCALE-IN] ASG Desired Capacity Decreased to ${nextDesired}`,
+      message: `Auto Scaling Group "${asgName}" scaled in from ${currentDesired} to ${nextDesired} EC2 instances.`,
+      details: {
+        ASG: asgName,
+        'Previous Capacity': currentDesired,
+        'New Desired Capacity': nextDesired,
+        'Min Capacity': minCapacity
+      }
+    });
 
     return {
       success: true,
@@ -713,6 +736,16 @@ export async function triggerInstanceFailure(targetInstanceId = null) {
       statusCode: 'InProgress'
     });
 
+    publishSnsAlert({
+      subject: `[CloudScale CHAOS] Scenario A: EC2 ${target.instanceId} Terminated (${target.az})`,
+      message: `Chaos Scenario A terminated ${target.instanceId} in ${target.az}. ASG is automatically launching a replacement instance.`,
+      details: {
+        'Terminated Instance': target.instanceId,
+        'Availability Zone': target.az,
+        Recovery: 'ShouldDecrementDesiredCapacity=false (auto-replace active)'
+      }
+    });
+
     return {
       success: true,
       failedInstanceId: target.instanceId,
@@ -758,6 +791,16 @@ export async function triggerAppHealthFailure(targetInstanceId = null, durationS
       stage: 'Health Check Poisoned',
       message: `${target.instanceId} returning 503 on /api/health; ALB will isolate within ~30s`,
       status: 'recovering'
+    });
+
+    publishSnsAlert({
+      subject: `[CloudScale CHAOS] Scenario B: HTTP 503 Injected on ${target.instanceId}`,
+      message: `/api/health is returning HTTP 503 on ${target.instanceId} (${target.az}). ALB target health checks will isolate the node and route traffic to healthy peers.`,
+      details: {
+        'Target Instance': target.instanceId,
+        'Availability Zone': target.az,
+        'Duration (s)': durationSeconds
+      }
     });
 
     return {
@@ -812,6 +855,16 @@ export async function triggerAzFailure(az = 'ap-southeast-2a', durationSeconds =
       status: 'recovering'
     });
 
+    publishSnsAlert({
+      subject: `[CloudScale CHAOS] Scenario C: Availability Zone ${az} Failover`,
+      message: `${inTargetAz.length} node(s) in ${az} failed health checks. ALB shifted 100% of traffic to ${inOtherAz.length} surviving node(s) in healthy AZ.`,
+      details: {
+        'Affected AZ': az,
+        'Impaired Nodes': inTargetAz.length,
+        'Surviving Healthy Nodes': inOtherAz.length
+      }
+    });
+
     return {
       success: true,
       affectedAz: az,
@@ -852,6 +905,14 @@ export async function restoreClusterHealth() {
       stage: 'Healthy',
       message: `Restored health checks across ${nodes.length} active cluster nodes`,
       status: 'recovered'
+    });
+
+    publishSnsAlert({
+      subject: `[CloudScale RECOVERY] Cluster Health Restored Across ${nodes.length} Node(s)`,
+      message: `All chaos flags cleared. ${nodes.length} active cluster EC2 instances restored to healthy state.`,
+      details: {
+        'Restored Nodes': nodes.length
+      }
     });
 
     return {

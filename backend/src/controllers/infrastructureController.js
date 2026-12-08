@@ -1,5 +1,8 @@
 import * as awsService from '../services/awsService.js';
 import { getSystemTelemetry } from '../services/systemTelemetryService.js';
+import { getClusterMetrics } from '../services/scalingService.js';
+import { resolveSnsTopicArn, sendTestAlertNotification } from '../services/snsService.js';
+import { awsConfig } from '../config/awsConfig.js';
 
 /**
  * GET /api/infrastructure/status
@@ -121,6 +124,41 @@ export async function getNetworkMetricsController(req, res, next) {
   try {
     const data = await awsService.getNetworkMetrics();
     res.status(200).json(data);
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/alerts/test
+ * Publishes an immediate test alert to the CloudScale AWS SNS topic
+ */
+export async function sendTestAlert(req, res, next) {
+  try {
+    const metrics = getClusterMetrics();
+    const result = await sendTestAlertNotification(metrics.summary);
+    res.status(200).json({
+      success: result.delivered || result.simulated,
+      ...result
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/alerts/status
+ * Reports SNS alert topic discovery status
+ */
+export async function getAlertStatus(req, res, next) {
+  try {
+    const topicArn = await resolveSnsTopicArn();
+    res.status(200).json({
+      topicName: awsConfig.snsTopicName,
+      topicArn: topicArn || null,
+      configured: Boolean(topicArn),
+      simulateAws: awsConfig.simulateAws
+    });
   } catch (err) {
     next(err);
   }

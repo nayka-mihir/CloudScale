@@ -99,3 +99,9 @@ variable "cpu_target_threshold" {
   type        = number
   default     = 70.0
 }
+
+variable "alert_email" {
+  description = "Email address for CloudScale real-time AWS SNS alerts (leave empty to skip creating email subscription)"
+  type        = string
+  default     = ""
+}

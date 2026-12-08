@@ -140,6 +140,12 @@ export const restoreClusterHealthApi = async () => {
   return response.data;
 };
 
+// --- Real-Time AWS SNS Alerts ---
+export const sendTestSnsAlertApi = async () => {
+  const response = await apiClient.post('/alerts/test');
+  return response.data;
+};
+
 /**
  * Executes a realistic computational workload operation via stateless HTTP request (no cookies)
  * so ALB distributes requests across all healthy EC2 targets.

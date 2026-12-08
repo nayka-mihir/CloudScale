@@ -352,7 +352,9 @@ resource "aws_iam_policy" "asg_policy" {
           "autoscaling:SetInstanceHealth",
           "cloudwatch:GetMetricData",
           "cloudwatch:ListMetrics",
-          "ec2:DescribeInstances"
+          "ec2:DescribeInstances",
+          "sns:Publish",
+          "sns:ListTopics"
         ]
         Resource = "*"
       }
@@ -543,7 +545,7 @@ resource "aws_launch_template" "lt" {
     # 3. Start CloudScale Container
     echo "Starting CloudScale application container with $IMAGE_TO_RUN..."
     docker rm -f cloudscale 2>/dev/null || true
-    docker run -d --name cloudscale --restart unless-stopped -p 80:80 -p 8080:8080 $IMAGE_TO_RUN
+    docker run -d --name cloudscale --restart unless-stopped -p 80:80 -p 8080:8080 -e SNS_TOPIC_ARN="${aws_sns_topic.alerts.arn}" $IMAGE_TO_RUN
 
     echo "=== CloudScale Bootstrap Completed Successfully ==="
   EOF
@@ -619,4 +621,103 @@ resource "aws_autoscaling_policy" "cpu_target_tracking" {
     }
     target_value = var.cpu_target_threshold
   }
+}
+
+# ==============================================================================
+# 7. REAL-TIME ALERTING (AWS SNS Topic, Email Subscription & CloudWatch Alarms)
+# ==============================================================================
+
+resource "aws_sns_topic" "alerts" {
+  name = "cloudscale-alerts"
+
+  tags = {
+    Name    = "cloudscale-alerts"
+    Project = "CloudScale"
+  }
+}
+
+resource "aws_sns_topic_policy" "alerts_policy" {
+  arn = aws_sns_topic.alerts.arn
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AllowCloudWatchAndAutoScalingPublish"
+        Effect = "Allow"
+        Principal = {
+          Service = [
+            "cloudwatch.amazonaws.com",
+            "autoscaling.amazonaws.com",
+            "events.amazonaws.com"
+          ]
+        }
+        Action   = "sns:Publish"
+        Resource = aws_sns_topic.alerts.arn
+      }
+    ]
+  })
+}
+
+# Optional email subscription (recipient must click Confirm Subscription link once)
+resource "aws_sns_topic_subscription" "email" {
+  count     = var.alert_email != "" ? 1 : 0
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Native ASG lifecycle email alerts when EC2 instances launch or terminate
+resource "aws_autoscaling_notification" "asg_events" {
+  group_names = [aws_autoscaling_group.asg.name]
+
+  notifications = [
+    "autoscaling:EC2_INSTANCE_LAUNCH",
+    "autoscaling:EC2_INSTANCE_TERMINATE",
+    "autoscaling:EC2_INSTANCE_LAUNCH_ERROR",
+    "autoscaling:EC2_INSTANCE_TERMINATE_ERROR"
+  ]
+
+  topic_arn = aws_sns_topic.alerts.arn
+}
+
+# CloudWatch High CPU Alarm (> 70%)
+resource "aws_cloudwatch_metric_alarm" "cpu_high" {
+  alarm_name          = "cloudscale-cpu-high"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = var.cpu_target_threshold
+  alarm_description   = "[CloudScale ALERT] High CPU utilization exceeded threshold - Auto Scaling evaluating scale-out"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    AutoScalingGroupName = aws_autoscaling_group.asg.name
+  }
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+  ok_actions    = [aws_sns_topic.alerts.arn]
+}
+
+# CloudWatch Low CPU Alarm (< 30%)
+resource "aws_cloudwatch_metric_alarm" "cpu_low" {
+  alarm_name          = "cloudscale-cpu-low"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = 30
+  alarm_description   = "[CloudScale ALERT] Low CPU utilization (< 30%) - Auto Scaling evaluating scale-in"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    AutoScalingGroupName = aws_autoscaling_group.asg.name
+  }
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
 }

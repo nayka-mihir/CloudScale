@@ -62,3 +62,13 @@ output "target_group_8080_arn" {
   description = "Target Group ARN for Port 8080"
   value       = aws_lb_target_group.tg_8080.arn
 }
+
+output "sns_topic_arn" {
+  description = "AWS SNS Topic ARN for CloudScale real-time alerts"
+  value       = aws_sns_topic.alerts.arn
+}
+
+output "sns_alert_email_status" {
+  description = "Status of optional email subscription on cloudscale-alerts SNS topic"
+  value       = var.alert_email != "" ? "Subscription created for ${var.alert_email} (confirm via inbox link)" : "No alert_email provided (set -var alert_email=you@example.com or subscribe in AWS Console)"
+}

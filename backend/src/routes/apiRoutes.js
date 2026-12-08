@@ -20,7 +20,9 @@ import {
   getInstancesMetrics,
   getScalingEvents,
   getSystemMetrics,
-  getNetworkMetricsController
+  getNetworkMetricsController,
+  sendTestAlert,
+  getAlertStatus
 } from '../controllers/infrastructureController.js';
 import { handleWorkload } from '../controllers/workloadController.js';
 import {
@@ -99,5 +101,9 @@ router.post('/chaos/restore', handleRestoreHealth);
 router.get('/chaos/timeline', handleGetRecoveryTimeline);
 router.post('/internal/chaos/app-fail', handleInternalAppFail);
 router.post('/internal/chaos/restore', handleInternalChaosRestore);
+
+// --- AWS SNS Real-Time Alerting ---
+router.post('/alerts/test', sendTestAlert);
+router.get('/alerts/status', getAlertStatus);
 
 export default router;
